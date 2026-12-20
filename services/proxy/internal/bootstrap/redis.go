@@ -3,8 +3,10 @@ package bootstrap
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
@@ -38,6 +41,14 @@ import (
 
 // authCacheRedisPingTO bounds the startup Ping that gates auth-cache wrap.
 const authCacheRedisPingTO = 2 * time.Second
+
+// contextCallerAuthProbeTO bounds the startup caller-auth probe. It stays short
+// so a wedged context service cannot stall proxy startup.
+const contextCallerAuthProbeTO = 1500 * time.Millisecond
+
+// callerAuthServiceToken is the fixed log label for the ADR-0096 caller-auth
+// scheme. Log labels are conventions, not values: keep them identical everywhere.
+const callerAuthServiceToken = "service-token"
 
 func setupRateLimiter(cfg config.Config, log *logger.Logger) (redis.UniversalClient, ratelimit.Limiter, error) {
 	if cfg.RedisURL == "" {
@@ -105,7 +116,7 @@ func setupAuthClients(
 		_ = dialed.conn.Close() //nolint:errcheck // best-effort cleanup; preserve constructor error
 		return authClients{}, err
 	}
-	logAuthClientsConfigured(log, cfg, validator)
+	logAuthClientsConfigured(log, cfg, validator, dialed.transport)
 	return authClients{
 		validator: validator, agentVerifier: agentVerifier,
 		policyFetcher: policyFetcher, policyVerifier: policyVerifier,
@@ -148,11 +159,16 @@ type dialedAuthGRPC struct {
 	conn      *grpc.ClientConn
 	client    authv1.AuthServiceClient
 	validator auth.TokenValidator
+	transport string
 }
 
 func dialAuthGRPC(cfg config.Config) (dialedAuthGRPC, error) {
+	creds, err := authTransportCredentials(cfg.Environment, cfg.AuthGRPCCACertFile)
+	if err != nil {
+		return dialedAuthGRPC{}, fmt.Errorf("auth grpc transport credentials: %w", err)
+	}
 	conn, err := grpc.NewClient(cfg.AuthGRPCAddr,
-		grpc.WithTransportCredentials(authTransportCredentials(cfg.Environment)),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
 		grpc.WithChainUnaryInterceptor(proxygrpc.RequestIDUnaryInterceptor()),
 	)
@@ -165,17 +181,21 @@ func dialAuthGRPC(cfg config.Config) (dialedAuthGRPC, error) {
 		_ = conn.Close() //nolint:errcheck // best-effort cleanup; preserve constructor error
 		return dialedAuthGRPC{}, fmt.Errorf("auth validator: %w", err)
 	}
-	return dialedAuthGRPC{conn: conn, client: client, validator: grpcValidator}, nil
+	return dialedAuthGRPC{
+		conn: conn, client: client, validator: grpcValidator,
+		transport: creds.Info().SecurityProtocol,
+	}, nil
 }
 
-func logAuthClientsConfigured(log *logger.Logger, cfg config.Config, validator auth.TokenValidator) {
+func logAuthClientsConfigured(log *logger.Logger, cfg config.Config, validator auth.TokenValidator, transport string) {
 	_, cacheActive := validator.(auth.CacheInvalidator)
 	log.InfoCtx(context.Background(), "auth grpc client configured",
 		"addr", cfg.AuthGRPCAddr,
 		"timeout", cfg.AuthValidateTimeout.String(),
 		"auth_cache_enabled", cfg.AuthCache.Enabled,
 		"auth_cache_active", cacheActive,
-		"tls", cfg.Environment != "development",
+		"transport", transport,
+		"custom_ca", strings.TrimSpace(cfg.AuthGRPCCACertFile) != "",
 	)
 }
 
@@ -184,31 +204,84 @@ type contextClients struct {
 	conn   *grpc.ClientConn
 }
 
+// setupContextClient builds the context client only when context assembly is
+// enabled. A disabled or target-less config dials nothing, probes nothing, and
+// never holds the service token.
 func setupContextClient(cfg config.Config, log *logger.Logger, m *ibexmetrics.ProxyRegistry) (contextClients, error) {
-	if strings.TrimSpace(cfg.ContextGRPCTarget) == "" {
+	if !cfg.ContextEnabled || strings.TrimSpace(cfg.ContextGRPCTarget) == "" {
 		return contextClients{}, nil
 	}
 	dialed, err := dialContextGRPC(cfg, log, m)
 	if err != nil {
 		return contextClients{}, err
 	}
+	if err := probeContextCallerAuth(dialed.client, log); err != nil {
+		_ = dialed.conn.Close() //nolint:errcheck // best-effort cleanup; preserve probe error
+		return contextClients{}, err
+	}
 	return dialed, nil
 }
 
+// Context-hop reconnect bounds. They exist because grpc.NewClient is lazy and
+// resolves a missing peer the gRPC way: base 1 s, x1.6, cap 120 s. The context
+// process starts long after the proxy (the profile orders context behind memory,
+// which is behind embedder, which is behind a ~2.3 GB TEI model load), so the
+// first dial is refused, the channel sits in TRANSIENT_FAILURE, and by the time
+// context binds the default schedule is sleeping in a 96-144 s window. Every
+// Assemble is fail-fast, so each call then returns UNAVAILABLE in under a
+// millisecond against a peer that is listening.
+//
+// 250 ms base / x1.6 / 2 s cap holds the worst-case reconnect (plus the 20 %
+// jitter) to 2.4 s, which is inside the v1 smoke's 7.5 s warm-up budget and
+// short enough that a peer appearing mid-smoke is discovered before the retries
+// run out. The cap holds in the steady state too: a peer that stays down is
+// retried about once every two seconds rather than once every two minutes,
+// which is cheap for a hop this profile keeps on loopback (ADR-0097 §4).
+//
+// 3 s MinConnectTimeout bounds a single attempt instead of gRPC's 20 s default,
+// so a peer that accepts TCP and then stalls (half-open socket, TLS handshake
+// that never finishes) cannot hold the subconn in CONNECTING for 20 s. It sits
+// above the 2 s cap, so the attempt window is a steady 3 s and a slow but
+// healthy dial is never cut short, and it stays a dial-time bound: no request
+// path waits on it.
+const (
+	contextDialBaseDelay         = 250 * time.Millisecond
+	contextDialMaxDelay          = 2 * time.Second
+	contextDialMinConnectTimeout = 3 * time.Second
+)
+
+// contextConnectParams bounds how long the context channel sleeps between
+// connection attempts. It deliberately does not add WithBlock: the peer is
+// optional by design and startup must not stall on it, so the laziness that
+// caused this defect stays, bounded by the schedule above.
+func contextConnectParams() grpc.ConnectParams {
+	return grpc.ConnectParams{
+		Backoff: backoff.Config{
+			BaseDelay:  contextDialBaseDelay,
+			Multiplier: 1.6,
+			Jitter:     0.2,
+			MaxDelay:   contextDialMaxDelay,
+		},
+		MinConnectTimeout: contextDialMinConnectTimeout,
+	}
+}
+
 func dialContextGRPC(cfg config.Config, log *logger.Logger, m *ibexmetrics.ProxyRegistry) (contextClients, error) {
+	creds, err := contextTransportCredentials(cfg)
+	if err != nil {
+		return contextClients{}, fmt.Errorf("context grpc transport credentials: %w", err)
+	}
 	conn, err := grpc.NewClient(cfg.ContextGRPCTarget,
-		// Same env-gated transport as dialAuthGRPC: plaintext only in development.
-		// Staging/production use TLS12. Do not force TLS in development — local auth/context
-		// stacks run without certs (acceptable risk; mirrors auth client).
-		grpc.WithTransportCredentials(authTransportCredentials(cfg.Environment)), // nosemgrep: go.grpc.tls.grpc-client-new-insecure-connection.grpc-client-new-insecure-connection
+		grpc.WithTransportCredentials(creds), // nosemgrep: go.grpc.tls.grpc-client-new-insecure-connection.grpc-client-new-insecure-connection
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
 		grpc.WithChainUnaryInterceptor(proxygrpc.RequestIDUnaryInterceptor()),
+		grpc.WithConnectParams(contextConnectParams()),
 	)
 	if err != nil {
 		return contextClients{}, fmt.Errorf("context grpc dial target=%s: %w", cfg.ContextGRPCTarget, err)
 	}
 	stub := contextv1.NewContextAssemblyServiceClient(conn)
-	client, err := contextclient.New(stub, cfg.ContextAssembleTimeout, log)
+	client, err := contextclient.New(stub, cfg.ContextAssembleTimeout, log, cfg.ContextGRPCServiceToken)
 	if err != nil {
 		_ = conn.Close() //nolint:errcheck // best-effort cleanup; preserve constructor error
 		return contextClients{}, fmt.Errorf("context client: %w", err)
@@ -217,16 +290,107 @@ func dialContextGRPC(cfg config.Config, log *logger.Logger, m *ibexmetrics.Proxy
 	log.InfoCtx(context.Background(), "context grpc client configured",
 		"target", cfg.ContextGRPCTarget,
 		"timeout", cfg.ContextAssembleTimeout.String(),
-		"tls", cfg.Environment != "development",
+		"caller_auth", callerAuthServiceToken,
+		"transport", contextTransportName(cfg),
 	)
 	return contextClients{client: client, conn: conn}, nil
 }
 
-func authTransportCredentials(environment string) credentials.TransportCredentials {
-	if environment == "" || environment == "development" {
-		return insecure.NewCredentials()
+// contextCallerAuthProber is satisfied by *contextclient.Client.
+type contextCallerAuthProber interface {
+	ProbeCallerAuth(ctx context.Context) error
+}
+
+// probeContextCallerAuth fails startup only when the context server rejects the
+// service token. An unproven probe (UNIMPLEMENTED from the stub RPC) and a
+// transport failure keep today's availability behaviour: warn and continue,
+// because the chat path is already fail-open and the documented rollout starts
+// the proxy before the guarded context image.
+func probeContextCallerAuth(prober contextCallerAuthProber, log *logger.Logger) error {
+	ctx, cancel := context.WithTimeout(context.Background(), contextCallerAuthProbeTO)
+	defer cancel()
+	err := prober.ProbeCallerAuth(ctx)
+	if err == nil {
+		log.InfoCtx(context.Background(), "context caller authentication probe passed",
+			"caller_auth", callerAuthServiceToken, "rpc", "SearchMemories")
+		return nil
 	}
-	return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
+	if errors.Is(err, contextclient.ErrCallerAuthRejected) {
+		return fmt.Errorf(
+			"context caller authentication rejected: IBEX_CONTEXT_GRPC_SERVICE_TOKEN is missing or does not match the context server: %w",
+			err,
+		)
+	}
+	if errors.Is(err, contextclient.ErrCallerAuthUnproven) {
+		log.WarnCtx(context.Background(),
+			"context caller authentication unproven; the SearchMemories stub returning UNIMPLEMENTED does not prove the caller guard is installed",
+			"caller_auth", callerAuthServiceToken, "rpc", "SearchMemories", "reason", err.Error())
+		return nil
+	}
+	// Stable class only: the wrapped error carries the gRPC code, never the token.
+	log.WarnCtx(context.Background(), "context caller authentication probe inconclusive; continuing",
+		"caller_auth", callerAuthServiceToken, "reason", err.Error())
+	return nil
+}
+
+// authTransportCredentials requires a per-install CA outside development.
+// A configured CA always selects TLS, including development.
+func authTransportCredentials(environment, caFile string) (credentials.TransportCredentials, error) {
+	if path := strings.TrimSpace(caFile); path != "" {
+		pool, err := loadAuthCA(path)
+		if err != nil {
+			return nil, err
+		}
+		return credentials.NewTLS(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}), nil
+	}
+	if environment == "development" {
+		return insecure.NewCredentials(), nil
+	}
+	return nil, fmt.Errorf("IBEX_AUTH_GRPC_CA_FILE is required outside development")
+}
+
+// loadAuthCA reads the per-install CA bundle. The error names the variable and
+// includes the path from the underlying *PathError; the path is not secret and
+// the error is only returned at startup, never per request.
+func loadAuthCA(path string) (*x509.CertPool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("IBEX_AUTH_GRPC_CA_FILE: cannot read CA bundle: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(raw) {
+		return nil, fmt.Errorf("IBEX_AUTH_GRPC_CA_FILE contains no parseable PEM certificate")
+	}
+	return pool, nil
+}
+
+// contextTransportCredentials selects the transport for the context hop.
+// ADR-0097 §4 permits plaintext only on loopback inside one network namespace:
+// when the profile declares the context process co-located (network_mode
+// "service:proxy", binding a loopback literal), the hop is plaintext by design.
+// Outside development, a non-co-located proxy still dials TLS rather
+// than silently sending a cleartext service token. The auth dial is never
+// affected by this decision, and the context hop never uses the auth CA.
+func contextTransportCredentials(cfg config.Config) (credentials.TransportCredentials, error) {
+	if cfg.ContextColocated || cfg.Environment == "development" {
+		return insecure.NewCredentials(), nil
+	}
+	// Context retains system trust; the AuthService CA belongs only to that hop.
+	return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}), nil
+}
+
+// contextTransportName reports the transport contextTransportCredentials
+// selects, derived from the credential itself so the label cannot drift from
+// the dial. It exists because a co-located production hop is plaintext, and
+// logging "tls" for it would be false.
+func contextTransportName(cfg config.Config) string {
+	if cfg.ContextColocated {
+		return "plaintext-loopback-colocated"
+	}
+	if cfg.Environment == "development" {
+		return "plaintext-development"
+	}
+	return "tls"
 }
 
 // authCacheDeps groups logger, metrics, and Redis for auth-cache wrap gating.

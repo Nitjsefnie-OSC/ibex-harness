@@ -112,7 +112,64 @@ class Settings(BaseSettings):
     maintenance_beat_seconds: float = Field(
         default=300.0,
         gt=0,
-        description="Interval for maintenance noop beat sweep",
+        description="Interval for scheduled maintenance and billing sweeps",
+    )
+    failed_tasks_scrub_days: int = Field(
+        default=7,
+        ge=1,
+        le=365,
+        validation_alias=AliasChoices("IBEX_WORKER_FAILED_TASKS_SCRUB_DAYS"),
+        description=(
+            "Dead-letter age at which args/kwargs/exception_message/traceback "
+            "are overwritten (P1-21); the row keeps its forensic shape"
+        ),
+    )
+    failed_tasks_retention_days: int = Field(
+        default=30,
+        ge=1,
+        le=3650,
+        validation_alias=AliasChoices("IBEX_WORKER_FAILED_TASKS_RETENTION_DAYS"),
+        description="Dead-letter age at which the row is deleted (P1-21)",
+    )
+    idempotency_ledger_retention_hours: int = Field(
+        default=24,
+        ge=1,
+        le=8760,
+        validation_alias=AliasChoices("IBEX_WORKER_IDEMPOTENCY_LEDGER_RETENTION_HOURS"),
+        description=(
+            "Age after finalize at which a replay record is deleted (P2-12); a "
+            "live claim is never removed"
+        ),
+    )
+    usage_facts_retention_months: int = Field(
+        default=13,
+        ge=1,
+        le=120,
+        validation_alias=AliasChoices("IBEX_WORKER_USAGE_FACTS_RETENTION_MONTHS"),
+        description=(
+            "Whole calendar months of ibex.usage_facts kept before the partition is dropped (P2-15)"
+        ),
+    )
+    lifecycle_erasure_job_timeout_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        le=3600,
+        validation_alias=AliasChoices(
+            "IBEX_WORKER_LIFECYCLE_ERASURE_JOB_TIMEOUT_SECONDS",
+        ),
+        description=(
+            "Wall-clock budget for one memory erasure, and the lease a claimed "
+            "outbox row holds; a row still unproven at its deadline is terminal"
+        ),
+    )
+    lifecycle_erasure_store_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        le=600,
+        validation_alias=AliasChoices(
+            "IBEX_WORKER_LIFECYCLE_ERASURE_STORE_TIMEOUT_SECONDS",
+        ),
+        description="Per-store budget inside one memory erasure",
     )
     result_expires_seconds: int = Field(
         default=3600,
@@ -161,6 +218,11 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("IBEX_WORKER_ENQUEUE_API_TOKEN"),
         description="Static Bearer token for proxy→worker extraction enqueue",
+    )
+    enqueue_claim_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("IBEX_WORKER_ENQUEUE_CLAIM_KEY"),
+        description="HMAC key for proxy→worker x-ibex-claim; must differ from bearer",
     )
     extraction_provider: str = Field(
         default="openai",
@@ -356,6 +418,16 @@ class Settings(BaseSettings):
         if self.result_backend:
             return self.result_backend
         return redis_url_with_db(self.redis_url, self.redis_db_results)
+
+    @model_validator(mode="after")
+    def _retention_windows_are_ordered(self) -> Settings:
+        if self.failed_tasks_scrub_days >= self.failed_tasks_retention_days:
+            msg = (
+                "failed_tasks_scrub_days must be less than failed_tasks_retention_days; "
+                "otherwise a row is deleted before its payload is scrubbed"
+            )
+            raise ValueError(msg)
+        return self
 
     @model_validator(mode="after")
     def _enqueue_metrics_ports_differ(self) -> Settings:

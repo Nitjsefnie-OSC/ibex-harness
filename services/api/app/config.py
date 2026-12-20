@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 CookieSameSite = Literal["lax", "strict", "none"]
 _MIN_HMAC_SECRET_BYTES = 32
+
+
+def secret_or_none(value: SecretStr | None) -> str | None:
+    """Return an optional secret field's plaintext, or None when unset.
+
+    `SecretStr` implements `__len__`, so an empty secret is falsy while a
+    whitespace-only one is truthy. That matches the pre-`SecretStr` `str` field,
+    where "" meant unconfigured. This helper unwraps the plaintext and maps an
+    empty value to None so "unset or empty means unconfigured" is explicit at
+    every call site instead of depending on object truthiness.
+    """
+    if value is None:
+        return None
+    plain = value.get_secret_value()
+    return plain or None
 
 
 class Settings(BaseSettings):
@@ -33,22 +49,61 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("IBEX_AUTH_GRPC_ADDR", "IBEX_API_AUTH_GRPC_ADDR"),
         description="Auth service gRPC target for ValidateToken",
     )
-    auth_timeout_ms: int = Field(default=50, ge=1)
-    auth_service_token: str | None = Field(
+    auth_grpc_ca_file: str | None = Field(
         default=None,
-        validation_alias=AliasChoices("IBEX_AUTH_SERVICE_TOKEN", "IBEX_API_AUTH_SERVICE_TOKEN"),
-        description="Dedicated API-to-AuthService lifecycle credential",
+        validation_alias="IBEX_AUTH_GRPC_CA_FILE",
+        description="CA bundle PEM used to verify AuthService gRPC TLS (ADR-0097 §4); "
+        "unset keeps the trust-gated plaintext dial",
+    )
+    auth_timeout_ms: int = Field(default=50, ge=1)
+    auth_lifecycle_token: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "IBEX_AUTH_LIFECYCLE_TOKEN", "IBEX_API_AUTH_LIFECYCLE_TOKEN"
+        ),
+        description="Dedicated API-to-AuthService credential for validate, revoke and "
+        "consume-step-up. It cannot issue sessions (finding S04).",
+    )
+    auth_issue_token: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("IBEX_AUTH_ISSUE_TOKEN", "IBEX_API_AUTH_ISSUE_TOKEN"),
+        description="Dedicated API-to-AuthService credential for IssueOperatorSession. "
+        "It cannot validate, revoke, or consume a step-up proof (finding S04).",
     )
 
     redis_url: str | None = Field(
         default=None,
-        description="Redis URL for org_suspend + rate-limit config pub/sub (optional; best-effort)",
+        validation_alias=AliasChoices("IBEX_API_REDIS_URL", "REDIS_URL"),
+        description="Redis URL for org_suspend + rate-limit config pub/sub, operator SSE "
+        "fan-in, and shared login/management rate limiting. Required outside development "
+        "for login and management rate limiting (requests fail closed with 503 when the "
+        "store is absent or unavailable; readiness fails). Development uses a per-process "
+        "in-memory limiter when unset. The URL may contain a password and is never logged. "
+        "IBEX_API_REDIS_URL is the API-specific name; REDIS_URL is the shared alias.",
     )
     rate_limit_default_rpm: int = Field(
         default=60,
         ge=1,
         le=1_000_000,
         description="Platform default org/agent RPM when no override row exists",
+    )
+    rate_limit_login_per_minute: int = Field(
+        default=30,
+        ge=1,
+        le=1_000_000,
+        description="Per-peer login attempts per fixed 60-second window (POST /v1/operator/session/login)",
+    )
+    rate_limit_management_per_minute: int = Field(
+        default=600,
+        ge=1,
+        le=1_000_000,
+        description="Per-organization authenticated management requests per fixed 60-second window",
+    )
+    rate_limit_redis_timeout_ms: int = Field(
+        default=250,
+        ge=10,
+        le=5000,
+        description="Deadline in milliseconds for each Redis rate-limit script call",
     )
     celery_broker_url: str | None = Field(
         default=None,
@@ -99,7 +154,7 @@ class Settings(BaseSettings):
     )
     # Provisional HS256 secret for 4.P.0 stub only. 4.P.1 moves issuance to auth (RS256).
     # Do not alias JWT_PRIVATE_KEY_PEM — PEM must never be used as HMAC material.
-    jwt_hmac_secret: str | None = Field(
+    jwt_hmac_secret: SecretStr | None = Field(
         default=None,
         validation_alias=AliasChoices("JWT_HMAC_SECRET", "IBEX_API_JWT_HMAC_SECRET"),
         description="Provisional HMAC secret for operator session JWTs (≥32 bytes when set)",
@@ -110,6 +165,11 @@ class Settings(BaseSettings):
             "DASHBOARD_JWT_PUBLIC_KEYS_PEM", "IBEX_API_JWT_PUBLIC_KEYS_PEM"
         ),
         description="PEM public key(s) for Auth-issued RS256 session JWTs (4.P.1 dual-verify)",
+    )
+    jwt_public_keys_file: str | None = Field(
+        default=None,
+        validation_alias="DASHBOARD_JWT_PUBLIC_KEYS_FILE",
+        description="Path to a PEM public key file loaded into jwt_public_keys_pem at startup",
     )
     jwt_key_id: str = Field(
         default="v1",
@@ -128,7 +188,7 @@ class Settings(BaseSettings):
             "DASHBOARD_REFRESH_COOKIE_NAME", "IBEX_API_DASHBOARD_REFRESH_COOKIE_NAME"
         ),
     )
-    dashboard_csrf_secret: str | None = Field(
+    dashboard_csrf_secret: SecretStr | None = Field(
         default=None,
         validation_alias=AliasChoices("DASHBOARD_CSRF_SECRET", "IBEX_API_DASHBOARD_CSRF_SECRET"),
         description="HMAC key material for CSRF double-submit tokens",
@@ -228,10 +288,10 @@ class Settings(BaseSettings):
 
     @field_validator("jwt_hmac_secret", mode="after")
     @classmethod
-    def _require_hmac_length(cls, value: str | None) -> str | None:
+    def _require_hmac_length(cls, value: SecretStr | None) -> SecretStr | None:
         if value is None:
             return None
-        if len(value.encode("utf-8")) < _MIN_HMAC_SECRET_BYTES:
+        if len(value.get_secret_value().encode("utf-8")) < _MIN_HMAC_SECRET_BYTES:
             raise ValueError(
                 f"JWT_HMAC_SECRET must be at least {_MIN_HMAC_SECRET_BYTES} bytes when set"
             )
@@ -302,8 +362,23 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _load_jwt_public_keys_file(self) -> Settings:
+        """Load ``DASHBOARD_JWT_PUBLIC_KEYS_FILE`` when no inline PEM is set.
+
+        A configured but unreadable or empty file is a startup failure, not a
+        request-time failure. The inline PEM always wins when both are set.
+        """
+        if (self.jwt_public_keys_pem or "").strip():
+            return self
+        path = (self.jwt_public_keys_file or "").strip()
+        if path:
+            self.jwt_public_keys_pem = _read_pem_file(path, "DASHBOARD_JWT_PUBLIC_KEYS_FILE")
+        return self
+
+    @model_validator(mode="after")
     def _operator_session_boundary(self) -> Settings:
         _validate_operator_session_boundary(self)
+        _validate_auth_ca_boundary(self)
         return self
 
     def cors_origin_list(self) -> list[str]:
@@ -313,6 +388,33 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def _read_pem_file(path: str, env_name: str) -> str:
+    """Read a PEM file or fail startup naming the responsible env var."""
+    try:
+        pem = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{env_name} is set but could not be read: {path}") from exc
+    if not pem.strip():
+        raise ValueError(f"{env_name} is set but the file is empty: {path}")
+    return pem
+
+
+def _validate_auth_ca_boundary(settings: Settings) -> None:
+    """Outside development the AuthService TLS CA is mandatory (ADR-0097 §4).
+
+    The API sends bearer tokens and a service credential on this hop; a
+    plaintext fallback in a protected profile would expose them. Development
+    keeps the existing trust-gated plaintext path for a host-run AuthService.
+    """
+    if settings.environment == "development":
+        return
+    if not (settings.auth_grpc_ca_file or "").strip():
+        raise ValueError(
+            "IBEX_AUTH_GRPC_CA_FILE is required outside development; "
+            "plaintext AuthService connections are not allowed"
+        )
 
 
 def _validate_operator_session_boundary(settings: Settings) -> None:
@@ -334,8 +436,12 @@ def _reject_hmac_outside_development(settings: Settings) -> None:
 def _require_non_dev_operator_material(settings: Settings) -> None:
     required = (
         (
-            settings.auth_service_token,
-            "IBEX_AUTH_SERVICE_TOKEN is required outside development when operator sessions are enabled",
+            secret_or_none(settings.auth_lifecycle_token),
+            "IBEX_AUTH_LIFECYCLE_TOKEN is required outside development when operator sessions are enabled",
+        ),
+        (
+            secret_or_none(settings.auth_issue_token),
+            "IBEX_AUTH_ISSUE_TOKEN is required outside development when operator sessions are enabled",
         ),
         (
             settings.operator_cursor_secret,
@@ -346,7 +452,10 @@ def _require_non_dev_operator_material(settings: Settings) -> None:
             "DASHBOARD_JWT_PUBLIC_KEYS_PEM is required outside development",
         ),
         (settings.redis_url, "REDIS_URL is required for non-development operator sessions"),
-        (settings.dashboard_csrf_secret, "DASHBOARD_CSRF_SECRET is required outside development"),
+        (
+            secret_or_none(settings.dashboard_csrf_secret),
+            "DASHBOARD_CSRF_SECRET is required outside development",
+        ),
     )
     for value, message in required:
         if not value:

@@ -104,33 +104,59 @@ type Config struct {
 	RedisURL            string
 	AuthGRPCAddr        string
 	AuthValidateTimeout time.Duration
+	// AuthGRPCCACertFile is the PEM CA bundle used to verify the AuthService
+	// gRPC server certificate (IBEX_AUTH_GRPC_CA_FILE, ADR-0097 §4). Empty
+	// selects the environment default: insecure in development, the system
+	// root pool elsewhere. When set, TLS is used in every environment.
+	AuthGRPCCACertFile string
 	// PolicyPublicKeysJSON maps key ids to PEM-encoded AuthService policy-signing
 	// public keys (IBEX_PROXY_POLICY_PUBLIC_KEYS, JSON object). Empty disables
 	// the GAP-002 policy snapshot stage.
 	PolicyPublicKeysJSON string
 	// PolicyMinEpoch is the minimum accepted signing-key epoch (0 accepts any).
-	PolicyMinEpoch         int64
+	PolicyMinEpoch int64
+	// DeprecationsFile is the committed deprecation record read at startup
+	// (IBEX_PROXY_DEPRECATIONS_FILE). Empty selects the repository default,
+	// engineering/architecture-v2/contracts/deprecations.json, resolved against
+	// the working directory and its ancestors; an absent record announces
+	// nothing, while an unreadable or malformed one fails startup.
+	DeprecationsFile       string
 	ContextGRPCTarget      string
 	ContextAssembleTimeout time.Duration
+	// ContextGRPCServiceToken is the shared secret sent as the
+	// x-ibex-context-service-token metadata entry for every context RPC
+	// (ADR-0096). Secret material: never log it.
+	ContextGRPCServiceToken string
 	// ContextEnabled gates Assemble on the chat hot path (3.5.D.2). Default false:
 	// Phase 2 directive-only injection. Independent of ContextGRPCTarget (nil client).
 	ContextEnabled bool
+	// ContextColocated declares that the context assembly process shares the
+	// proxy's network namespace and binds a loopback IP literal, so the context
+	// hop is plaintext by design (IBEX_CONTEXT_COLOCATED, ADR-0097 §4). It is the
+	// only way to enable context outside development, and it does not relax the
+	// loopback-target rule: a non-loopback target is still rejected.
+	ContextColocated bool
 	// ContextEmbedMetadata gates embedding the top-level `ibex` JSON block in
 	// non-streaming chat responses (3.5.D.3). Default false: headers-only surface.
 	ContextEmbedMetadata bool
-	AuthCache            AuthCacheConfig
-	MaxRequestBodyBytes  int64
-	RequestIDHeader      string
-	TraceIDHeader        string
-	ErrorDocsBase        string
-	RateLimit            RateLimitConfig
-	ShutdownTimeout      time.Duration
-	Telemetry            telemetry.Config
-	LLMMode              string
-	OpenAI               OpenAIConfig
-	Anthropic            AnthropicConfig
-	SelfHosted           SelfHostedConfig
-	Tokenizer            TokenizerConfig
+	// ToolEgress is "off" or "allowlist". In allowlist mode the response pipeline refuses
+	// any tool call whose function name is not in ToolAllowlist (ADR-0099, wholesale half).
+	ToolEgress string
+	// ToolAllowlist holds the permitted tool names. Required when ToolEgress is allowlist.
+	ToolAllowlist       []string
+	AuthCache           AuthCacheConfig
+	MaxRequestBodyBytes int64
+	RequestIDHeader     string
+	TraceIDHeader       string
+	ErrorDocsBase       string
+	RateLimit           RateLimitConfig
+	ShutdownTimeout     time.Duration
+	Telemetry           telemetry.Config
+	LLMMode             string
+	OpenAI              OpenAIConfig
+	Anthropic           AnthropicConfig
+	SelfHosted          SelfHostedConfig
+	Tokenizer           TokenizerConfig
 	// ModelCapabilityOverlays extends BuiltInCapabilityCatalog for ExtraModels (ADR-0041).
 	ModelCapabilityOverlays []provider.ModelCapability
 	// Provider circuit breaker (shared defaults).
@@ -163,6 +189,7 @@ type Config struct {
 	ExtractionTurnsTTL     time.Duration
 	WorkerEnqueueBaseURL   string
 	WorkerEnqueueAPIToken  string
+	WorkerEnqueueClaimKey  string
 }
 
 // ApplyDefaults fills zero-valued fields so httptest and partial Config literals behave like Load().

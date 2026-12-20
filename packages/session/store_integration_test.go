@@ -11,6 +11,7 @@ import (
 	"time"
 
 	migratepg "github.com/Rick1330/ibex-harness/infra/migrations/postgres"
+	"github.com/Rick1330/ibex-harness/infra/testing/runtimeconn"
 	"github.com/Rick1330/ibex-harness/packages/session"
 	"github.com/Rick1330/ibex-harness/packages/telemetry"
 	"github.com/google/uuid"
@@ -401,6 +402,7 @@ func resetSchema(t *testing.T, db *sql.DB) {
 	_, _ = db.ExecContext(ctx, `DROP SCHEMA IF EXISTS ibex_billing CASCADE`)
 	_, _ = db.ExecContext(ctx, `DROP SCHEMA IF EXISTS ibex_core CASCADE`)
 	_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS schema_migrations`)
+	runtimeconn.ResetCapabilityRoles(ctx, db)
 	_, _ = db.ExecContext(ctx, `DROP ROLE IF EXISTS ibex_app`)
 }
 
@@ -412,12 +414,15 @@ func seedOrgAgent(t *testing.T, db *sql.DB, name, slug string) (uuid.UUID, uuid.
 	agentSlug := "agent-" + slug
 	var orgID, userID, agentID string
 	err := withServiceAccount(ctx, db, func(tx *sql.Tx) error {
+		// nosemgrep: go_sql_rule-concat-sqli -- test fixture: the statement is a literal with $n placeholders and every flagged value is a bound argument.
 		if err := tx.QueryRowContext(ctx, seedInsertOrgSQL, name, slug).Scan(&orgID); err != nil {
 			return err
 		}
+		// nosemgrep: go_sql_rule-concat-sqli -- test fixture: the statement is a literal with $n placeholders and every flagged value is a bound argument.
 		if err := tx.QueryRowContext(ctx, seedInsertUserSQL, orgID, email, name).Scan(&userID); err != nil {
 			return err
 		}
+		// nosemgrep: go_sql_rule-concat-sqli -- test fixture: the statement is a literal with $n placeholders and every flagged value is a bound argument.
 		return tx.QueryRowContext(ctx, seedInsertAgentSQL, orgID, userID, agentName, agentSlug).Scan(&agentID)
 	})
 	if err != nil {
@@ -433,9 +438,11 @@ func seedOrgAgentSameOrg(t *testing.T, db *sql.DB, orgID uuid.UUID, agentSlug st
 	agentName := "Agent " + agentSlug
 	var userID, agentID string
 	err := withServiceAccount(ctx, db, func(tx *sql.Tx) error {
+		// nosemgrep: go_sql_rule-concat-sqli -- test fixture: the statement is a literal with $n placeholders and every flagged value is a bound argument.
 		if err := tx.QueryRowContext(ctx, seedInsertUserSQL, orgID.String(), email, agentName).Scan(&userID); err != nil {
 			return err
 		}
+		// nosemgrep: go_sql_rule-concat-sqli -- test fixture: the statement is a literal with $n placeholders and every flagged value is a bound argument.
 		return tx.QueryRowContext(ctx, seedInsertAgentSQL, orgID.String(), userID, agentName, agentSlug).Scan(&agentID)
 	})
 	if err != nil {
@@ -450,9 +457,9 @@ func withServiceAccount(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error)
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.is_service_account', 'true', true)`); err != nil {
-		return err
-	}
+	// No app.is_service_account here: 000063 stopped every policy reading it, so
+	// the GUC was a no-op. These fixtures seed as the owner login the test DSN
+	// provides, where RLS is not enforced.
 	if err := fn(tx); err != nil {
 		return err
 	}

@@ -7,6 +7,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -23,7 +24,7 @@ from app.budget_publish import (
     RedisBudgetPublisher,
 )
 from app.config import Settings, get_settings
-from app.db import create_engine, create_session_factory
+from app.db import assert_capability_login, create_engine, create_session_factory
 from app.drain import DrainState
 from app.errors import (
     ApiError,
@@ -35,6 +36,13 @@ from app.errors import (
 from app.http_metrics import HTTPMetricsMiddleware
 from app.logutil import install_request_id_log_filter, request_id_for_log
 from app.middleware.csrf import CSRFMiddleware
+from app.middleware.deprecations import (
+    DeprecationHeaders,
+    DeprecationHeadersMiddleware,
+    load_deprecation_headers,
+)
+from app.middleware.forwarded_scheme import ForwardedSchemeMiddleware
+from app.middleware.login_rate_limit import LoginRateLimitMiddleware
 from app.middleware.request_id import RequestIdMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.model_policy_publish import (
@@ -43,6 +51,7 @@ from app.model_policy_publish import (
     RedisModelPolicyPublisher,
 )
 from app.probes import probe_router
+from app.rate_limit import RateLimiter, build_rate_limiter
 from app.rate_limit_publish import (
     NoopRateLimitConfigPublisher,
     RateLimitConfigPublisher,
@@ -59,14 +68,22 @@ from app.routers.billing import router as billing_router
 from app.routers.capture_policies import router as capture_policies_router
 from app.routers.legal_holds import router as legal_holds_router
 from app.routers.model_policies import router as model_policies_router
+from app.routers.operator_agents import router as operator_agents_router
+from app.routers.operator_directives import router as operator_directives_router
 from app.routers.operator_events import router as operator_events_router
+from app.routers.operator_evidence import router as operator_evidence_router
+from app.routers.operator_evidence_deletions import router as operator_evidence_deletions_router
+from app.routers.operator_memories import router as operator_memories_router
 from app.routers.operator_overview import router as operator_overview_router
+from app.routers.operator_sessions import router as operator_sessions_router
+from app.routers.operator_timeseries import router as operator_timeseries_router
 from app.routers.operator_traces import router as operator_traces_router
 from app.routers.organizations import router as organizations_router
 from app.routers.platform import router as platform_router
 from app.routers.providers import router as providers_router
 from app.routers.rate_limits import router as rate_limits_router
 from app.routers.session import router as session_router
+from app.routers.step_up import router as step_up_router
 from app.routers.tenant import router as tenant_router
 from app.routers.tokens import router as tokens_router
 from app.routers.usage_query import router as usage_query_router
@@ -87,9 +104,15 @@ class ApiRuntimeOverrides:
     org_suspend_publisher: OrgSuspendPublisher | None = None
     rate_limit_config_publisher: RateLimitConfigPublisher | None = None
     rate_limit_counter: RedisRateLimitCounter | None = None
+    rate_limiter: RateLimiter | None = None
     model_policy_publisher: ModelPolicyPublisher | None = None
     budget_publisher: BudgetPublisher | None = None
     enqueue_org_deletion: Callable[[str, str], None] | None = None
+    # Test/runtime wiring for the deprecation emitter: both default to the committed
+    # ``engineering/architecture-v2/contracts/`` files. A test points them at a temporary
+    # record so the committed one is never mutated.
+    deprecation_record: Path | None = None
+    deprecation_registry: Path | None = None
 
 
 @dataclass
@@ -106,6 +129,7 @@ class ApiAppState:
     org_suspend_publisher: OrgSuspendPublisher | None = field(default=None, repr=False)
     rate_limit_config_publisher: RateLimitConfigPublisher | None = field(default=None, repr=False)
     rate_limit_counter: RedisRateLimitCounter | None = field(default=None, repr=False)
+    rate_limiter: RateLimiter | None = field(default=None, repr=False)
     model_policy_publisher: ModelPolicyPublisher | None = field(default=None, repr=False)
     budget_publisher: BudgetPublisher | None = field(default=None, repr=False)
     enqueue_org_deletion: Callable[[str, str], None] | None = field(default=None, repr=False)
@@ -131,6 +155,7 @@ def create_app(
         org_suspend_publisher=hooks.org_suspend_publisher,
         rate_limit_config_publisher=hooks.rate_limit_config_publisher,
         rate_limit_counter=hooks.rate_limit_counter,
+        rate_limiter=hooks.rate_limiter,
         model_policy_publisher=hooks.model_policy_publisher,
         budget_publisher=hooks.budget_publisher,
         enqueue_org_deletion=hooks.enqueue_org_deletion,
@@ -157,7 +182,13 @@ def create_app(
     application.add_exception_handler(StarletteHTTPException, http_exception_handler)
     application.add_exception_handler(Exception, unhandled_error_handler)
     _mount_routers(application)
-    _mount_middleware(application, cfg)
+    _mount_middleware(
+        application,
+        cfg,
+        # Read once, here: uvicorn constructs the app once per process, and the middleware
+        # never touches the record per request. An untrusted record yields an empty map.
+        load_deprecation_headers(hooks.deprecation_record, hooks.deprecation_registry),
+    )
     return application
 
 
@@ -177,21 +208,43 @@ def _mount_routers(application: FastAPI) -> None:
         legal_holds_router,
         capture_policies_router,
         session_router,
+        step_up_router,
         operator_events_router,
+        operator_evidence_router,
+        operator_evidence_deletions_router,
+        operator_directives_router,
+        operator_agents_router,
+        operator_memories_router,
+        operator_sessions_router,
         operator_overview_router,
+        operator_timeseries_router,
         operator_traces_router,
         platform_router,
     ):
         application.include_router(router)
 
 
-def _mount_middleware(application: FastAPI, cfg: Settings) -> None:
+def _mount_middleware(
+    application: FastAPI,
+    cfg: Settings,
+    deprecations: DeprecationHeaders,
+) -> None:
     # Middleware: last added = outermost. CORS must be outermost (Sonar/FastAPI).
     # CSRF is pure ASGI so RequestId contextvars remain visible to handlers.
+    # The deprecation emitter sits closest to the router, where the matched route is
+    # already in the scope, and is mounted only when the record produces a route: with
+    # today's empty record the stack is byte-for-byte what it was before this middleware.
+    if deprecations.routes:
+        application.add_middleware(DeprecationHeadersMiddleware, routes=deprecations.routes)
+    application.add_middleware(
+        LoginRateLimitMiddleware,
+        state=application.state.api,
+    )
     application.add_middleware(SecurityHeadersMiddleware)
     application.add_middleware(HTTPMetricsMiddleware)
     application.add_middleware(CSRFMiddleware, settings=cfg)
     application.add_middleware(RequestIdMiddleware)
+    application.add_middleware(ForwardedSchemeMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origin_list(),
@@ -202,10 +255,20 @@ def _mount_middleware(application: FastAPI, cfg: Settings) -> None:
             "Content-Type",
             "X-Request-ID",
             "X-CSRF-Token",
+            # The org-deletion step-up proof. A browser names every non-simple
+            # header in its preflight, so leaving this out rejects the DELETE
+            # before the handler can ask for the proof.
+            "X-IBEX-Step-Up",
             "Last-Event-ID",
             "Accept",
         ],
-        expose_headers=["X-Request-ID", "X-IBEX-Drain"],
+        expose_headers=[
+            "X-Request-ID",
+            "X-IBEX-Drain",
+            "Deprecation",
+            "Sunset",
+            "Retry-After",
+        ],
         max_age=600,
     )
 
@@ -219,6 +282,7 @@ def _mark_not_ready(state: ApiAppState, message: str) -> None:
 def _wire_runtime_defaults(state: ApiAppState, cfg: Settings) -> None:
     _wire_auth_clients(state, cfg)
     _wire_publishers(state, cfg)
+    _wire_rate_limiter(state, cfg)
     if state.enqueue_org_deletion is None:
         from app.services.organizations import unconfigured_org_deletion_enqueue
 
@@ -229,21 +293,41 @@ def _wire_runtime_defaults(state: ApiAppState, cfg: Settings) -> None:
         )
 
 
+def _auth_timeout_seconds(cfg: Settings) -> float:
+    """Auth call deadline, floored so a real Argon2id verify can finish.
+
+    The configured value is a readiness-shaped budget (50 ms by default);
+    a PAT validation is given 200 ms so the verify can finish instead of
+    failing closed with DEADLINE_EXCEEDED and returning 503. The floor is
+    headroom above the verify itself and also covers the revoker,
+    token-manager, and provider-credential RPCs wired here.
+    """
+    return max(cfg.auth_timeout_ms / 1000.0, 0.2)
+
+
 def _wire_auth_clients(state: ApiAppState, cfg: Settings) -> None:
-    timeout = max(cfg.auth_timeout_ms / 1000.0, 0.2)
+    timeout = _auth_timeout_seconds(cfg)
     if state.token_revoker is None:
         from authclient.revoke import GRPCTokenRevoker
 
-        state.token_revoker = GRPCTokenRevoker(cfg.auth_grpc_addr, timeout_seconds=timeout)
+        state.token_revoker = GRPCTokenRevoker(
+            cfg.auth_grpc_addr,
+            timeout_seconds=timeout,
+            ca_file=cfg.auth_grpc_ca_file,
+        )
     if state.token_manager is None:
         from authclient.tokens import GRPCTokenManager
 
-        state.token_manager = GRPCTokenManager(cfg.auth_grpc_addr, timeout_seconds=timeout)
+        state.token_manager = GRPCTokenManager(
+            cfg.auth_grpc_addr,
+            timeout_seconds=timeout,
+            ca_file=cfg.auth_grpc_ca_file,
+        )
     if state.provider_credential_manager is None:
         from authclient.provider_credentials import GRPCProviderCredentialManager
 
         state.provider_credential_manager = GRPCProviderCredentialManager(
-            cfg.auth_grpc_addr, timeout_seconds=timeout
+            cfg.auth_grpc_addr, timeout_seconds=timeout, ca_file=cfg.auth_grpc_ca_file
         )
 
 
@@ -274,6 +358,11 @@ def _wire_publishers(state: ApiAppState, cfg: Settings) -> None:
             if cfg.redis_url
             else NoopBudgetPublisher()
         )
+
+
+def _wire_rate_limiter(state: ApiAppState, cfg: Settings) -> None:
+    if state.rate_limiter is None:
+        state.rate_limiter = build_rate_limiter(cfg)
 
 
 async def _aclose_optional(obj: object | None) -> None:
@@ -310,6 +399,7 @@ async def _close_runtime(state: ApiAppState, auth: TokenValidator) -> None:
         state.org_suspend_publisher,
         state.rate_limit_config_publisher,
         state.rate_limit_counter,
+        state.rate_limiter,
         state.model_policy_publisher,
         state.budget_publisher,
     ):
@@ -331,6 +421,12 @@ async def _startup_database(
     state.engine = engine
     state.session_factory = create_session_factory(engine)
     await _refresh_readiness(state, auth=auth, engine=engine)
+    if state.ready:
+        # A wrong login starts silently and re-enables the RLS bypass the
+        # tenancy guarantee rests on, so it fails startup rather than the first
+        # request. Gated on readiness: an unreachable database stays a
+        # not-ready state, not a crash loop.
+        await assert_capability_login(engine)
 
 
 def _start_redis_fan_in(state: ApiAppState, cfg: Settings) -> None:
@@ -358,7 +454,8 @@ async def _api_service_lifespan(
     logger.info("api service starting port=%s request_id=%s", cfg.port, request_id_for_log())
     auth = validator or GRPCTokenValidator(
         cfg.auth_grpc_addr,
-        timeout_seconds=cfg.auth_timeout_ms / 1000.0,
+        timeout_seconds=_auth_timeout_seconds(cfg),
+        ca_file=cfg.auth_grpc_ca_file,
     )
     state.validator = auth
     _wire_runtime_defaults(state, cfg)

@@ -7,30 +7,15 @@ name: Memory Benchmarks
 # Successful main collects notify the benchmark bot when enabled.
 
 on:
+  # P1-25: no path filter at the trigger. A required status check has to be published on
+  # every pull request; a trigger-level filter means "this workflow never ran" on unrelated
+  # PRs, which leaves the check permanently Expected and blocks the merge. The path decision
+  # now lives in `detect-memory-bench-changes`, and `ci-gate-memory-benchmark` publishes the
+  # verdict on every event.
   pull_request:
     branches: [main]
-    paths:
-      - 'services/memory/**'
-      - 'benchmarks/memory/**'
-      - 'benchmarks/memory/ranking_quality/**'
-      - 'benchmarks/memory/write_pipeline/**'
-      - 'benchmarks/data-schema/hnsw-benchmark-data.schema.json'
-      - 'benchmarks/data-schema/ranking-quality-benchmark-data.schema.json'
-      - 'benchmarks/data-schema/write-pipeline-benchmark-data.schema.json'
-      - 'infra/scripts/memory-bench.sh'
-      - '.github/workflows/memory-benchmark.yml'
   push:
     branches: [main]
-    paths:
-      - 'services/memory/**'
-      - 'benchmarks/memory/**'
-      - 'benchmarks/memory/ranking_quality/**'
-      - 'benchmarks/memory/write_pipeline/**'
-      - 'benchmarks/data-schema/hnsw-benchmark-data.schema.json'
-      - 'benchmarks/data-schema/ranking-quality-benchmark-data.schema.json'
-      - 'benchmarks/data-schema/write-pipeline-benchmark-data.schema.json'
-      - 'infra/scripts/memory-bench.sh'
-      - '.github/workflows/memory-benchmark.yml'
   schedule:
     # Weekly full suite (Sunday 05:00 UTC) after proxy benches
     - cron: '0 5 * * 0'
@@ -69,7 +54,7 @@ jobs:
       bench_profile: ${{ steps.profile.outputs.bench_profile }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -92,9 +77,116 @@ jobs:
           echo "bench_profile=$profile" >> "$GITHUB_OUTPUT"
           echo "Resolved MEMORY_BENCH_PROFILE=$profile"
 
+  # P1-25: decides whether the three collectors are due. The filter mirrors the path list
+  # the trigger used to carry, so the set of PRs and main pushes that collect is unchanged;
+  # only the publishing of a verdict is new.
+  detect-memory-bench-changes:
+    name: detect-memory-bench-changes
+    runs-on: ubuntu-latest
+    permissions:
+      # dorny/paths-filter reads the PR file list through the API.
+      contents: read
+      pull-requests: read
+    outputs:
+      bench_active: ${{ steps.decide.outputs.bench_active }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      # push events are diffed with git, which needs the history to find the previous commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Every input the three collectors consume, not just the code they bench. A
+      # collector that loads an unchanged script, schema, or lockfile measures a tree the
+      # PR did not change, so a regression in that file would pass the gate it should
+      # have failed. Grouped: benched code and benches; the published-data schemas; the
+      # validators; the scripts the collector steps call (memory-bench.sh, the
+      # db-migrate.sh it runs, the memory-uv-sync.sh every collector runs and the wheel
+      # builders that script calls); the migrations db-migrate.sh applies; the dependency
+      # files read at run time (the Go module the migrate command builds from, the wheel
+      # sources, the hash-locked jsonschema set the validators install); and this
+      # workflow. `.github/scripts/test-evaluate-memory-benchmark-gate.sh` asserts every
+      # entry below still matches, so a path cannot be dropped silently.
+      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+        id: filter
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          filters: |
+            memory_bench:
+              - 'services/memory/**'
+              - 'benchmarks/memory/**'
+              - 'benchmarks/memory/ranking_quality/**'
+              - 'benchmarks/memory/write_pipeline/**'
+              - 'benchmarks/data-schema/hnsw-benchmark-data.schema.json'
+              - 'benchmarks/data-schema/ranking-quality-benchmark-data.schema.json'
+              - 'benchmarks/data-schema/write-pipeline-benchmark-data.schema.json'
+              - 'benchmarks/scripts/check_hnsw_gate_status.py'
+              - 'benchmarks/scripts/validate_published_hnsw.py'
+              - 'benchmarks/scripts/validate_published_memory_suite.py'
+              - 'infra/scripts/memory-bench.sh'
+              - 'infra/scripts/db-migrate.sh'
+              - 'infra/scripts/memory-uv-sync.sh'
+              - 'infra/scripts/build-authclient-wheel.sh'
+              - 'infra/scripts/build-ibex-async-db-wheel.sh'
+              - 'infra/scripts/build-ibex-idempotency-wheel.sh'
+              - 'infra/migrations/postgres/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'packages/authclient/**'
+              - 'packages/ibex_async_db/**'
+              - 'packages/ibex_idempotency/**'
+              - '.github/requirements/jsonschema.in'
+              - '.github/requirements/jsonschema.txt'
+              - '.github/workflows/memory-benchmark.yml'
+
+      - id: decide
+        name: Decide whether the collectors run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          FILTERED: ${{ steps.filter.outputs.memory_bench }}
+        run: |
+          set -euo pipefail
+          # Dependabot branches live inside this repository, so the same-repository check
+          # passes for them, but GitHub withholds repository secrets from `dependabot[bot]`
+          # runs and the collectors need the benchmark bot App. Skipping is the honest
+          # outcome; a red run that everyone learns to ignore is worse than a skip.
+          if [ "$ACTOR" = "dependabot[bot]" ]; then
+            echo "bench_active=false" >> "$GITHUB_OUTPUT"
+            echo "MEMORY_BENCH_ACTIVE=false (dependabot run: no bot App credentials)"
+            exit 0
+          fi
+          case "$EVENT_NAME" in
+            schedule|workflow_dispatch)
+              # Explicit full runs; there is no diff to filter on.
+              active=true
+              ;;
+            *)
+              # An empty value means the filter did not produce a verdict. Running the
+              # collectors is the safe default: a detector bug must not silently skip a gate.
+              active="${FILTERED:-true}"
+              ;;
+          esac
+          case "$active" in
+            true|false) ;;
+            *) echo "unexpected filter output: $active" >&2; exit 1 ;;
+          esac
+          echo "bench_active=$active" >> "$GITHUB_OUTPUT"
+          echo "MEMORY_BENCH_ACTIVE=$active"
+
   collect-hnsw-benchmarks:
     name: collect-hnsw-benchmarks
-    needs: detect-memory-bench-profile
+    needs: [detect-memory-bench-profile, detect-memory-bench-changes]
+    # A collector needs both a due path verdict and a resolved profile; without the
+    # profile the job would run with an empty MEMORY_BENCH_PROFILE and mask the failure.
+    if: >-
+      needs.detect-memory-bench-changes.outputs.bench_active == 'true' &&
+      needs.detect-memory-bench-profile.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     permissions:
@@ -125,7 +217,7 @@ jobs:
           --shm-size=2gb
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -133,12 +225,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Resolve profile knobs
         id: knobs
@@ -316,7 +408,7 @@ jobs:
 
       - name: Upload HNSW artifact
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hnsw-benchmark-data
           path: site/public/benchmarks/hnsw-benchmark-data.json
@@ -337,7 +429,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -367,7 +459,12 @@ jobs:
 
   collect-ranking-quality:
     name: collect-ranking-quality
-    needs: detect-memory-bench-profile
+    needs: [detect-memory-bench-profile, detect-memory-bench-changes]
+    # A collector needs both a due path verdict and a resolved profile; without the
+    # profile the job would run with an empty MEMORY_BENCH_PROFILE and mask the failure.
+    if: >-
+      needs.detect-memory-bench-changes.outputs.bench_active == 'true' &&
+      needs.detect-memory-bench-profile.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -393,7 +490,7 @@ jobs:
           --health-retries 20
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -401,12 +498,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Install psql client
         run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
@@ -417,11 +514,21 @@ jobs:
       - name: Install memory service deps
         run: bash infra/scripts/memory-uv-sync.sh
 
-      - name: Validate gold set
+      - name: Validate gold sets
         run: |
           set -euo pipefail
           PYTHONPATH=services/memory services/memory/.venv/bin/python \
             benchmarks/memory/ranking_quality/validate_gold_set.py
+          PYTHONPATH=services/memory services/memory/.venv/bin/python \
+            benchmarks/memory/ranking_quality/validate_gold_set_v2.py
+
+      # The harness has its own tests (gold-set rules, mode gate, scoring); nothing ran them
+      # until this step existed, so a regression there could not fail any check.
+      - name: Ranking-quality harness tests
+        run: |
+          set -euo pipefail
+          PYTHONPATH=services/memory services/memory/.venv/bin/python -m pytest -q \
+            benchmarks/memory/ranking_quality
 
       - name: Run ranking-quality bench
         run: |
@@ -434,6 +541,24 @@ jobs:
           set -euo pipefail
           PYTHONPATH=services/memory services/memory/.venv/bin/python \
             benchmarks/memory/ranking_quality/regression_gate.py
+
+      # Track C's evidence comes from here: every mode over the same corpus, recorded, then
+      # scored. Without this step `modes-latest.json` could only be produced by a test fixture,
+      # so the published comparison would have no run behind it.
+      - name: Run multi-mode ranking bench
+        run: |
+          set -euo pipefail
+          PYTHONPATH=services/memory services/memory/.venv/bin/python \
+            benchmarks/memory/ranking_quality/run_modes.py \
+            --reranker stub/lexical-overlap@1
+
+      # Reports as well as gates: the Markdown table goes to the run summary and the verdict to
+      # modes-gate.json, so a failing run can be read without re-running it.
+      - name: Enforce multi-mode ranking gate
+        run: |
+          set -euo pipefail
+          PYTHONPATH=services/memory services/memory/.venv/bin/python \
+            benchmarks/memory/ranking_quality/check_mode_gate.py | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Build published ranking-quality data
         if: always()
@@ -525,18 +650,21 @@ jobs:
 
       - name: Upload ranking-quality artifact
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ranking-quality-benchmark
           path: |
             benchmarks/memory/ranking_quality/output/latest.json
             benchmarks/memory/ranking_quality/output/gate-result.json
+            benchmarks/memory/ranking_quality/output/modes-latest.json
+            benchmarks/memory/ranking_quality/output/modes-recorded.json
+            benchmarks/memory/ranking_quality/output/modes-gate.json
           retention-days: 14
           if-no-files-found: error
 
       - name: Upload ranking-quality published data
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ranking-quality-benchmark-data
           path: site/public/benchmarks/ranking-quality-benchmark-data.json
@@ -597,7 +725,12 @@ jobs:
 
   collect-write-pipeline-bench:
     name: collect-write-pipeline-bench
-    needs: detect-memory-bench-profile
+    needs: [detect-memory-bench-profile, detect-memory-bench-changes]
+    # A collector needs both a due path verdict and a resolved profile; without the
+    # profile the job would run with an empty MEMORY_BENCH_PROFILE and mask the failure.
+    if: >-
+      needs.detect-memory-bench-changes.outputs.bench_active == 'true' &&
+      needs.detect-memory-bench-profile.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -623,7 +756,7 @@ jobs:
           --health-retries 20
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -631,12 +764,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Install psql client
         run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
@@ -748,7 +881,7 @@ jobs:
 
       - name: Upload write-pipeline artifact
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: write-pipeline-benchmark
           path: |
@@ -759,7 +892,7 @@ jobs:
 
       - name: Upload write-pipeline published data
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: write-pipeline-benchmark-data
           path: site/public/benchmarks/write-pipeline-benchmark-data.json
@@ -817,3 +950,39 @@ jobs:
             echo "## Write-pipeline PR comment skipped"
             echo "Fork PRs upload the \`write-pipeline-benchmark-data\` artifact only (no bot comment)."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # P1-25: the aggregate is always-run, so `ci-gate-memory-benchmark` is published on every
+  # pull request -- including the ones where the collectors are not due and are skipped. That
+  # is what makes it safe to require: it can never stay "Expected" waiting for a job that a
+  # path filter suppressed. When the collectors are due, a skipped or failed one fails it.
+  ci-gate-memory-benchmark:
+    name: ci-gate-memory-benchmark
+    needs:
+      - detect-memory-bench-changes
+      - collect-hnsw-benchmarks
+      - collect-ranking-quality
+      - collect-write-pipeline-bench
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Evaluate memory benchmark gate
+        env:
+          BENCH_ACTIVE: ${{ needs.detect-memory-bench-changes.outputs.bench_active }}
+          DETECTOR_RESULT: ${{ needs.detect-memory-bench-changes.result }}
+          HNSW_RESULT: ${{ needs.collect-hnsw-benchmarks.result }}
+          RANKING_RESULT: ${{ needs.collect-ranking-quality.result }}
+          WRITE_RESULT: ${{ needs.collect-write-pipeline-bench.result }}
+        run: |
+          bash .github/scripts/evaluate-memory-benchmark-gate.sh \
+            "$BENCH_ACTIVE" "$DETECTOR_RESULT" \
+            "$HNSW_RESULT" "$RANKING_RESULT" "$WRITE_RESULT"

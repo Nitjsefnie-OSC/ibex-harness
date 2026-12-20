@@ -67,6 +67,15 @@ class MemoryOrganizationUnavailableError(ConflictError):
         super().__init__(message)
 
 
+class LegalHoldActiveError(ConflictError):
+    """A legal hold preserves the organization's data; destruction is refused."""
+
+    code = "LEGAL_HOLD_ACTIVE"
+
+    def __init__(self, message: str = "A legal hold is active for this organization") -> None:
+        super().__init__(message)
+
+
 class ExternalServiceError(IBEXError):
     code = "UPSTREAM_ERROR"
     http_status = 503
@@ -74,6 +83,19 @@ class ExternalServiceError(IBEXError):
 
 class EmbeddingServiceError(ExternalServiceError):
     code = "EMBEDDING_FAILED"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str | None = None,
+        reason: str | None = None,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.field = field
+        self.reason = reason
+        self.status_code = status_code
 
 
 class MemoryDatabaseError(ExternalServiceError):

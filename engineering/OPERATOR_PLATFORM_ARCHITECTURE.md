@@ -2,7 +2,7 @@
 
 ## Purpose and status
 
-This document defines the target architecture and evidence boundary for the operator product. The canonical authenticated application name is **`services/console`**. `site/` remains the public documentation site. `services/dashboard/` is only the temporary 4.P.0 compatibility shell and is not a second production product.
+This document defines the target architecture and evidence boundary for the operator product. The canonical authenticated application name is **`services/console`**. `site/` remains the public documentation site. The dashboard compatibility shell was retired by ADR-0090; the Console is the only operator application.
 
 The current repository baseline is `e4525e3` (D2 metadata-only trace slice, following D1 `fc8735c`). Statements below distinguish four states: **implemented** means verified in the current source; **mounted-but-provisional** means code is present but not production-ready; **specified-not-implemented** means a contract or design exists without a verified implementation; **deferred** means intentionally outside the current slice. A design contract is not deployment evidence.
 
@@ -15,11 +15,12 @@ IBEX is an **auditable context-and-policy provenance debugger**. The operator UI
 | Surface | Status in baseline | Ownership and constraint |
 |---|---|---|
 | `site/` | Implemented public site | Public docs, roadmap, benchmark, and marketing content only. Do not place authenticated operator routes here. |
-| `services/dashboard/` | Mounted-but-provisional | Static 4.P.0 connection/session/SSE compatibility shell. Retain while migration proceeds; do not expand it into Track D. |
-| `services/console/` | Mounted-but-provisional | Canonical Next.js operator application. D2 metadata Explore list/detail is live-mode opt-in and server-only; hosted AuthService, two-tenant, deployment, and promotion evidence remain open. |
-| Overview/context/health/events contract | Mounted backend foundations, operator composition not fully verified | Ownership must remain server/API-side; the operator client must not infer missing evidence. |
+| `services/console/` | Mounted-but-provisional | Canonical Nuxt 4 + Nitro operator application (ADR-0088). Eight of ten core surfaces are live: Overview and Platform health (D1), Agents, Memories, Evidence, and metadata-only Explore/Trace (D2), Sessions (D3), and directive version metadata (D5). Hosted AuthService, two-tenant, deployment, and promotion evidence remain open. |
+| Overview/context/health/events contract | Mounted D1 read composition, still provisional | Ownership must remain server/API-side; the operator client must not infer missing evidence. |
 | Explore / Trace Inspector metadata slice | Mounted-but-provisional | D2 list/detail metadata is mounted with explicit unavailable sections; full query, provenance joins, content, score, replay, and actions remain unaccepted. |
-| Sessions, Memories, Incidents, Directives, Drift, Billing, Analytics, Agents, Settings | Specified-not-implemented unless a separate implementation record proves otherwise | Enable one vertical slice at a time after data, security, contract, browser, and rollback gates pass. |
+| Agents, Memories, Evidence, Sessions, Directives | Mounted-but-provisional | Current live core reads span D2, D3, and D5. They are metadata/read slices only; directive text, diffs, promotion history, and all directive mutations/CRUD remain unavailable. |
+| Policies, Settings | Preview | Core-tier designs remain preview and do not render as live evidence. |
+| Incidents, Drift, Budgets, Analytics, Audit, Providers, MCP tools, Access | Specified-not-implemented or preview | Platform-tier surfaces remain outside the live core read slice; each needs its owning contract and evidence before promotion. |
 | Full production operator deployment and shell retirement | Deferred | Requires approved runtime ownership, staging browser promotion, rollback evidence, and parity decision. |
 
 ## Contract layers
@@ -28,8 +29,8 @@ IBEX is an **auditable context-and-policy provenance debugger**. The operator UI
 |---|---|---|---|
 | Identity | session, tenant membership, permission, assurance, revocation | Auth service/API | Backend foundations exist; console integration is not claimed. |
 | Operator context | principal, active organization, roles/permissions, step-up, feature/kill-switch state, allowed navigation | API/BFF | Specified; expose only fields verified by the server. |
-| Overview | metrics with source, freshness, completeness, generated time, and optionality | API read model | Specified D1 contract; not a claim that all cards/charts exist. |
-| Platform health | liveness/readiness and dependency-aware health facts | owning runtime/API | Existing service health is separate from an operator health composition. |
+| Overview | metrics with source, freshness, completeness, generated time, and optionality | API read model | Mounted D1 read slice; not a claim that all cards/charts exist. |
+| Platform health | liveness/readiness and dependency-aware health facts | owning runtime/API | Mounted D1 read; hosted freshness, recovery and deployment evidence remain open. |
 | Operator events | versioned SSE envelope, event ID, sequence, resume, deduplication, completeness | API/event plane | Shell parser is tested; production operator stream contract requires evidence. |
 | Evidence | trace/span/event IDs, parent links, sequence, operation kind, status, provenance | evidence plane | Required data model; missing evidence is `unknown`, never fabricated. |
 | Publication | event identity, aggregate sequence, schema version, digest, delivery state | Postgres outbox/relay | Target contract; replay and projection evidence required. |
@@ -40,15 +41,18 @@ IBEX is an **auditable context-and-policy provenance debugger**. The operator UI
 
 ## Server-only DAL and BFF boundary
 
-`services/console` must use a server-only DAL/BFF for privileged data. DAL modules must be marked `import 'server-only'`; resolve the authenticated session and organization on the server, authorize the request, call the owning API, validate the response, redact sensitive fields, and return minimal DTOs. Client components must never import server-only clients, bearer credentials, provider secrets, or raw tenant context.
+`services/console` must use a server-only BFF for privileged data. Server-only modules live under `server/` and must never be imported by client components. The BFF resolves the authenticated session and organization on the server, authorizes the request, calls the owning API, validates the response, redacts sensitive fields, and returns minimal DTOs. Client components must never import server-only clients, bearer credentials, provider secrets, or raw tenant context.
 
-Use Next.js proxy preprocessing only for lightweight routing/correlation concerns. Route Handlers are narrow same-origin BFF functions for session/bootstrap, CSRF-protected mutations, small composed reads, short-lived exports, or SSE forwarding when topology requires it. There must be no generic open proxy. Final authorization remains in the DAL and API.
+Use Nitro server middleware only for lightweight routing and correlation concerns. Nitro server routes are narrow same-origin BFF functions for session/bootstrap, CSRF-protected mutations, small composed reads, short-lived exports, or SSE forwarding when topology requires it. There must be no generic open proxy. Final authorization remains in the DAL and API.
 
 ## API contract ownership and validation
 
 The owning backend service owns each contract; console owns presentation and client behavior, not truth. The API pipeline must produce a versioned **OpenAPI snapshot**, generate the TypeScript client from that snapshot, and run runtime validation at the BFF/DAL boundary. CI must fail on snapshot drift, generated-client drift, incompatible fixtures, or an unhandled response shape. SSE envelopes require a versioned schema validator and `Last-Event-ID` resume tests. Hand-maintained mock types are not a contract.
 
-The initial D1 contract is limited to `context`, `overview`, `platform/health`, and `events` reads as approved by the API owner. Exact deployed paths, hostnames, and route availability remain an open decision unless verified by an implementation record.
+The current live core read slices are D1 (`context`, `overview`, `platform/health`, and event connection state), D2
+(`agents`, `memories`, `evidence`, and metadata-only trace reads), D3 (session metadata and turn-to-trace reads), and
+D5 (directive version metadata). Exact deployed paths and route availability remain implementation-owned; directive
+text, diffs, promotion history, and all mutation/CRUD routes are not mounted.
 
 ## Security and response policy
 
@@ -68,9 +72,9 @@ Mandatory identifiers are not inferred from timestamps or content hashes: `trace
 
 ## Deployment and runtime ownership
 
-The deployment owner must explicitly choose one approved runtime for `services/console`: a versioned static artifact/workload with an approved BFF/API/SSE topology, or an approved transition runtime for the migration period. No hostname, ingress, Cloudflare project, Kubernetes workload, image, workflow, or production promotion is assumed from this document. The static compatibility shell may remain independently runnable until the canonical artifact has parity and rollback evidence.
+The deployment owner must explicitly choose one approved runtime for `services/console`: a versioned static artifact/workload with an approved BFF/API/SSE topology, or an approved transition runtime for the migration period. No hostname, ingress, Cloudflare project, Kubernetes workload, image, workflow, or production promotion is assumed from this document. The dashboard compatibility shell was retired by ADR-0090; its manual preview workflow and workspace entry are removed.
 
-Staging promotion must use the console artifact and authenticated browser evidence, not a public-docs smoke test. Promotion requires contract/OpenAPI and generated-client checks, four-role/two-tenant browser journeys, accessibility/visual/hostile-content/cache/SSE/performance gates, immutable artifact evidence, and a named rollback owner. Rollback must restore the prior known-good console artifact/digest and verify session, cache, SSE drain, and tenant boundaries. Retire `services/dashboard` only after an approved parity matrix, migration notice, rollback window, and removal of its workflow/runtime references; no retirement date is claimed here.
+Staging promotion must use the console artifact and authenticated browser evidence, not a public-docs smoke test. Promotion requires contract/OpenAPI and generated-client checks, four-role/two-tenant browser journeys, accessibility/visual/hostile-content/cache/SSE/performance gates, immutable artifact evidence, and a named rollback owner. Rollback must restore the prior known-good console artifact/digest and verify session, cache, SSE drain, and tenant boundaries.
 
 ## Required trace prerequisites
 

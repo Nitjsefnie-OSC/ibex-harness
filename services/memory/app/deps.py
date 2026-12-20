@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Annotated, TypeVar
+from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends, Header, HTTPException, Request
 from ibex_idempotency import PostgresIdempotencyLedger
@@ -11,29 +12,24 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.auth.client import TokenValidator, ValidateResult, parse_authorization_header
 from app.auth.errors import AuthFailedError, AuthUnavailableError
+from app.config import Settings
+from app.error_metadata import field_metadata_label
 from app.feedback.service import MemoryFeedbackService
 from app.permissions import MEMORY_READ, MEMORY_WRITE, has_permission
 from app.read.hot_cache import MemoryHotCacheReader
+from app.read.lineage import MemoryLineageRepository
 from app.read.repository import MemoryReadRepository
 from app.write.cache import MemoryCacheWriter
 from app.write.orchestrator import MemoryWriteOrchestrator
 
-_T = TypeVar("_T")
+# Org claim context assembly sends with a memory read. Optional on the wire:
+# memory still derives the tenant from the token, so an older context
+# deployment that sends nothing keeps its current behaviour.
+ORG_HEADER = "X-Ibex-Org-Id"
 
 
-def _require_memory_component(
-    request: Request,
-    attr: str,
-    *,
-    message: str,
-) -> _T:
-    value = getattr(request.app.state.memory, attr, None)
-    if value is None:
-        raise HTTPException(
-            status_code=503,
-            detail={"code": "SERVICE_DEGRADED", "message": message},
-        )
-    return value
+def _memory_component(request: Request, attr: str) -> object | None:
+    return getattr(request.app.state.memory, attr, None)
 
 
 def _optional_memory_component(request: Request, attr: str) -> object | None:
@@ -41,17 +37,33 @@ def _optional_memory_component(request: Request, attr: str) -> object | None:
 
 
 def get_validator(request: Request) -> TokenValidator:
-    return _require_memory_component(request, "validator", message="Auth not configured")
+    value = _memory_component(request, "validator")
+    if value is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "SERVICE_DEGRADED", "message": "Auth not configured"},
+        )
+    return value  # type: ignore[return-value]
 
 
 def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
-    return _require_memory_component(request, "session_factory", message="Database not configured")
+    value = _memory_component(request, "session_factory")
+    if value is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "SERVICE_DEGRADED", "message": "Database not configured"},
+        )
+    return value  # type: ignore[return-value]
 
 
 def get_write_orchestrator(request: Request) -> MemoryWriteOrchestrator:
-    return _require_memory_component(
-        request, "write_orchestrator", message="Write path not configured"
-    )
+    value = _memory_component(request, "write_orchestrator")
+    if value is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "SERVICE_DEGRADED", "message": "Write path not configured"},
+        )
+    return value  # type: ignore[return-value]
 
 
 async def require_token(
@@ -64,7 +76,7 @@ async def require_token(
     except AuthFailedError as exc:
         raise HTTPException(
             status_code=401,
-            detail={"code": "MISSING_TOKEN", "message": str(exc)},
+            detail={"code": "MISSING_TOKEN", "message": "Authentication required"},
         ) from exc
     except AuthUnavailableError as exc:
         raise HTTPException(
@@ -83,7 +95,7 @@ def _require_memory_permission(
             status_code=403,
             detail={
                 "code": "INSUFFICIENT_PERMISSIONS",
-                "message": f"Permission required: {label}",
+                "message": f"Permission required: {field_metadata_label(label)}",
             },
         )
     return token
@@ -101,14 +113,73 @@ def require_memory_read(
     return _require_memory_permission(token, MEMORY_READ, "memory:read")
 
 
+def require_memory_read_for_org(
+    token: Annotated[ValidateResult, Depends(require_memory_read)],
+    org_header: Annotated[str | None, Header(alias=ORG_HEADER)] = None,
+) -> ValidateResult:
+    """``memory:read`` plus, when sent, an org claim that must match the token.
+
+    Context assembly sends ``X-Ibex-Org-Id`` for the org it is assembling for.
+    The tenant is still derived from the validated token: the header is a check,
+    never a second source of truth, and it can only narrow access.
+
+    - header absent: the token's org. Unchanged behaviour on purpose, so an
+      older context deployment keeps working during rollout.
+    - header names the token's org: unchanged.
+    - header names any other org: 403 ``ORG_MISMATCH`` before the route body
+      runs, so no read happens for the refused org.
+    - header is not a UUID: 400 ``INVALID_ORG_HEADER``.
+
+    Neither error names the organizations involved or says whether the named
+    org exists or holds memories: the caller is not authorized for it, so any
+    such detail would be an existence leak.
+    """
+    if org_header is None:
+        return token
+    try:
+        header_org = UUID(org_header.strip())
+    except ValueError as exc:
+        raise _invalid_org_header() from exc
+    if header_org != token.org_id:
+        raise _org_mismatch()
+    return token
+
+
+def _invalid_org_header() -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={"code": "INVALID_ORG_HEADER", "message": f"{ORG_HEADER} must be a UUID"},
+    )
+
+
+def _org_mismatch() -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail={
+            "code": "ORG_MISMATCH",
+            "message": f"{ORG_HEADER} does not match the token's organization",
+        },
+    )
+
+
 def get_read_repository(request: Request) -> MemoryReadRepository:
-    return _require_memory_component(request, "read_repository", message="Read path not configured")
+    value = _memory_component(request, "read_repository")
+    if value is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "SERVICE_DEGRADED", "message": "Read path not configured"},
+        )
+    return value  # type: ignore[return-value]
 
 
 def get_embedding_client(request: Request):
-    return _require_memory_component(
-        request, "embedding_client", message="Embedding client not configured"
-    )
+    value = _memory_component(request, "embedding_client")
+    if value is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "SERVICE_DEGRADED", "message": "Embedding client not configured"},
+        )
+    return value
 
 
 def get_idempotency_ledger(request: Request):
@@ -140,6 +211,7 @@ class HotMemoryContext:
     token: ValidateResult
     hot_cache_reader: MemoryHotCacheReader
     session_factory: async_sessionmaker[AsyncSession]
+    settings: Settings
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,20 +220,58 @@ class FeedbackMemoryContext:
     feedback_service: MemoryFeedbackService
 
 
+@dataclass(frozen=True, slots=True)
+class LineageMemoryContext:
+    token: ValidateResult
+    lineage_repository: MemoryLineageRepository
+
+
+def get_lineage_repository(request: Request) -> MemoryLineageRepository:
+    value = _memory_component(request, "lineage_repository")
+    if value is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "SERVICE_DEGRADED", "message": "Lineage read path not configured"},
+        )
+    return value  # type: ignore[return-value]
+
+
+def get_lineage_memory_context(
+    token: Annotated[ValidateResult, Depends(require_memory_read)],
+    lineage_repository: Annotated[MemoryLineageRepository, Depends(get_lineage_repository)],
+) -> LineageMemoryContext:
+    return LineageMemoryContext(token=token, lineage_repository=lineage_repository)
+
+
 def get_feedback_service(request: Request) -> MemoryFeedbackService:
-    return _require_memory_component(
-        request, "feedback_service", message="Feedback path not configured"
-    )
+    value = _memory_component(request, "feedback_service")
+    if value is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "SERVICE_DEGRADED", "message": "Feedback path not configured"},
+        )
+    return value  # type: ignore[return-value]
+
+
+def _require_app_settings(request: Request) -> Settings:
+    settings = getattr(request.app.state, "settings", None)
+    if settings is None:
+        raise RuntimeError("application settings are not configured")
+    return settings
 
 
 def get_hot_cache_reader(request: Request) -> MemoryHotCacheReader:
-    return _require_memory_component(
-        request, "hot_cache_reader", message="Hot cache read path not configured"
-    )
+    value = _memory_component(request, "hot_cache_reader")
+    if value is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "SERVICE_DEGRADED", "message": "Hot cache read path not configured"},
+        )
+    return value  # type: ignore[return-value]
 
 
 def get_search_memory_context(
-    token: Annotated[ValidateResult, Depends(require_memory_read)],
+    token: Annotated[ValidateResult, Depends(require_memory_read_for_org)],
     read_repository: Annotated[MemoryReadRepository, Depends(get_read_repository)],
     embedding_client: Annotated[object, Depends(get_embedding_client)],
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)],
@@ -175,7 +285,8 @@ def get_search_memory_context(
 
 
 def get_hot_memory_context(
-    token: Annotated[ValidateResult, Depends(require_memory_read)],
+    request: Request,
+    token: Annotated[ValidateResult, Depends(require_memory_read_for_org)],
     hot_cache_reader: Annotated[MemoryHotCacheReader, Depends(get_hot_cache_reader)],
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)],
 ) -> HotMemoryContext:
@@ -183,6 +294,9 @@ def get_hot_memory_context(
         token=token,
         hot_cache_reader=hot_cache_reader,
         session_factory=session_factory,
+        # The app's settings, not a fresh environment read: create_app(settings=...) must be
+        # what both routes honour, or /search and /hot can disagree about the same switch.
+        settings=_require_app_settings(request),
     )
 
 

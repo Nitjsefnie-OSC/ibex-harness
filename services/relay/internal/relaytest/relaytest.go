@@ -14,6 +14,7 @@ import (
 	"time"
 
 	migratepg "github.com/Rick1330/ibex-harness/infra/migrations/postgres"
+	"github.com/Rick1330/ibex-harness/infra/testing/testutil"
 	"github.com/Rick1330/ibex-harness/packages/evidenceoutbox"
 	"github.com/Rick1330/ibex-harness/services/relay/internal/fence"
 	"github.com/google/uuid"
@@ -74,6 +75,7 @@ func ResetSchema(t *testing.T, db *sql.DB) {
 	_, _ = db.ExecContext(ctx, `DROP SCHEMA IF EXISTS ibex_billing CASCADE`)
 	_, _ = db.ExecContext(ctx, `DROP SCHEMA IF EXISTS ibex_core CASCADE`)
 	_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS schema_migrations`)
+	testutil.ResetCapabilityRoles(ctx, db)
 	_, _ = db.ExecContext(ctx, `DROP ROLE IF EXISTS ibex_app`)
 	_, _ = db.ExecContext(ctx, `DROP ROLE IF EXISTS ibex_evidence_relay`)
 	_, _ = db.ExecContext(ctx, `DROP ROLE IF EXISTS ibex_service`)
@@ -89,9 +91,6 @@ func SeedOrgWithSession(t *testing.T, db *sql.DB, slug string) (orgID, sessionID
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.is_service_account', 'true', true)`); err != nil {
-		t.Fatalf("service account: %v", err)
-	}
 	if err := tx.QueryRowContext(ctx,
 		`INSERT INTO ibex_core.organizations (name, slug) VALUES ('relay-test-org-' || $1, $1) RETURNING id`,
 		slug).Scan(&orgID); err != nil {
@@ -129,9 +128,6 @@ func SoftDeleteSession(t *testing.T, db *sql.DB, sessionID uuid.UUID) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.is_service_account', 'true', true)`); err != nil {
-		t.Fatalf("service account: %v", err)
-	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE ibex_core.sessions SET deleted_at = NOW() WHERE id = $1`, sessionID); err != nil {
 		t.Fatalf("soft delete: %v", err)

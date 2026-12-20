@@ -57,12 +57,15 @@ See [.env.example](.env.example).
 | `IBEX_PORT` | `8080` | HTTP listen port |
 | `REDIS_URL` | (empty in development) | Required outside development for shared rate limiting; Redis operation failure returns `503 SERVICE_DEGRADED` before provider work. Development may omit it and use the explicit Noop limiter. |
 | `IBEX_AUTH_GRPC_ADDR` | `127.0.0.1:9091` | Auth gRPC target |
+| `IBEX_AUTH_GRPC_CA_FILE` | (empty; required outside development) | PEM CA bundle used to verify AuthService TLS (ADR-0097 §4). Outside development the proxy pins this CA and fails startup if it is missing; development may omit it for the plaintext local AuthService |
 | `IBEX_AUTH_VALIDATE_TIMEOUT` | `50ms` | Per-request validate budget (also bounds `IssuePolicySnapshot`) |
 | `IBEX_PROXY_POLICY_PUBLIC_KEYS` | (empty; stage disabled) | JSON `key_id` → PEM RSA public keys for `policy-snapshot.v1` verification (GAP-002); required outside development when protected routes are mounted |
 | `IBEX_PROXY_POLICY_MIN_EPOCH` | `0` | Minimum accepted policy-signing epoch |
-| `IBEX_CONTEXT_ENABLED` | `false` | Master switch for Assemble on chat path; `false` = Phase 2 directive-only |
+| `IBEX_CONTEXT_ENABLED` | `false` | Master switch for Assemble on chat path; `false` = Phase 2 directive-only. With a target set, rejected outside `IBEX_ENV=development` unless `IBEX_CONTEXT_COLOCATED=true` (the context server has no TLS) |
+| `IBEX_CONTEXT_COLOCATED` | `false` | Fail-closed opt-in (ADR-0097 §4): the context process shares the proxy's network namespace and binds a loopback IP literal. It never relaxes the loopback-target rule |
 | `IBEX_CONTEXT_EMBED_METADATA` | `false` | Embed top-level `ibex` JSON in non-streaming responses (3.5.D.3) |
-| `IBEX_CONTEXT_GRPC_TARGET` | `127.0.0.1:9092` | Context assembly gRPC dial target (empty skips dial) |
+| `IBEX_CONTEXT_GRPC_TARGET` | `127.0.0.1:9092` | Context assembly gRPC dial target (empty skips dial); must resolve to loopback when context is enabled |
+| `IBEX_CONTEXT_GRPC_SERVICE_TOKEN` | (empty) | Shared caller token sent as exactly one `x-ibex-context-service-token` metadata entry ([ADR-0096](../../engineering/adr/0096-context-grpc-caller-authentication.md)); required when enabled and the target is set. Secret; never logged |
 | `IBEX_CONTEXT_ASSEMBLE_TIMEOUT` | `45ms` | Per-call AssembleContext budget (fail-open) |
 | `IBEX_AUTH_CACHE_ENABLED` | `true` | Bloom + LRU in front of ValidateToken |
 | `IBEX_MAX_REQUEST_BODY_BYTES` | `1048576` | Chat body cap (1 MiB) |
@@ -118,6 +121,28 @@ are set when Assemble was attempted (stream and non-stream, including provider f
 Embedded `ibex` JSON metadata is shipped in **3.5.D.3** behind `IBEX_CONTEXT_EMBED_METADATA`
 (`IBEXMetadataStage` on the non-streaming response pipeline; streaming remains headers-only).
 
+### Caller authentication (ADR-0096)
+
+Every `AssembleContext` call carries exactly one `x-ibex-context-service-token` metadata
+entry built once from `IBEX_CONTEXT_GRPC_SERVICE_TOKEN`. The client attaches that entry and
+forwards no caller metadata, so a duplicate token or the auth-service `x-ibex-service-token`
+cannot reach the wire. On startup the proxy probes the server with `SearchMemories`:
+`UNAUTHENTICATED` fails startup naming `IBEX_CONTEXT_GRPC_SERVICE_TOKEN`; `UNIMPLEMENTED` is
+recorded as **unproven**, because the stub method returns the same code on a server with no
+caller guard at all, so the proxy logs a warning and continues; a transport failure is also
+non-fatal because per-request assembly is fail-open.
+
+Config validation requires the token when `IBEX_CONTEXT_ENABLED=true` and
+`IBEX_CONTEXT_GRPC_TARGET` is non-empty, requires that target to resolve exclusively to
+loopback (the token is cleartext metadata), and rejects context enabled outside
+`IBEX_ENV=development` unless `IBEX_CONTEXT_COLOCATED=true` declares that the context
+process shares the proxy's network namespace and binds a loopback IP literal (ADR-0097 §4).
+The opt-in never relaxes the loopback rule: a non-loopback target is still rejected.
+
+This authenticates the caller, not the user: the token is a shared secret and the asserted
+`PrincipalContext` is unsigned, so a token holder can still assert any principal, and tenant
+isolation remains a proxy-side property of the verified auth claims.
+
 ## Next (Phase 2.5+) — remaining planning baseline
 
 Anthropic adapter, model capability registry, self-hosted OpenAI-compatible adapter,
@@ -139,14 +164,14 @@ Terminal 1 — auth:
 
 ```bash
 make compose-dev-up && make db-migrate
-POSTGRES_DSN=postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable \
+IBEX_ENV=development POSTGRES_DSN=postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable \
   IBEX_GRPC_PORT=9091 go run ./services/auth/cmd/auth
 ```
 
 Terminal 2 — proxy:
 
 ```bash
-IBEX_AUTH_GRPC_ADDR=127.0.0.1:9091 REDIS_URL=redis://localhost:6379/0 \
+IBEX_ENV=development IBEX_AUTH_GRPC_ADDR=127.0.0.1:9091 REDIS_URL=redis://localhost:6379/0 \
   POSTGRES_DSN=postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable \
   go run ./services/proxy/cmd/proxy
 ```
@@ -162,6 +187,7 @@ $RepoRoot = 'C:\path\to\ibex-harness'   # set to your clone
 Set-Location $RepoRoot
 make compose-dev-up
 make db-migrate
+$env:IBEX_ENV = "development"
 $env:POSTGRES_DSN = "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable"
 $env:IBEX_GRPC_PORT = "9091"
 go run ./services/auth/cmd/auth
@@ -172,6 +198,7 @@ Terminal 2 — proxy (new window; auth must stay running):
 ```powershell
 $RepoRoot = 'C:\path\to\ibex-harness'   # set to your clone
 Set-Location $RepoRoot
+$env:IBEX_ENV = "development"
 $env:IBEX_AUTH_GRPC_ADDR = "127.0.0.1:9091"
 $env:REDIS_URL = "redis://localhost:6379/0"
 $env:POSTGRES_DSN = "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable"
@@ -188,14 +215,24 @@ curl -s -H "Authorization: Bearer <pat>" -H "X-IBEX-Agent-ID: <agent-uuid>" http
 Chat (bash):
 
 ```bash
+# A non-streaming chat completion must carry an Idempotency-Key once the durable
+# ledger is wired, and POSTGRES_DSN above wires it. Without the header the proxy
+# answers 400 VALIDATION_ERROR and never calls the provider, with
+# field_errors[0].field = "header.Idempotency-Key". Use a fresh key per logical
+# request: the same key replays the stored response instead of calling the
+# provider again.
 curl -s -X POST http://localhost:8080/v1/chat/completions \
   -H "Authorization: Bearer <pat>" \
   -H "Content-Type: application/json" \
   -H "X-IBEX-Agent-ID: 550e8400-e29b-41d4-a716-446655440000" \
+  -H "Idempotency-Key: $(uuidgen)" \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}'
 # expect HTTP 200 under default IBEX_LLM_MODE=mock (registered model)
+# 400 VALIDATION_ERROR when Idempotency-Key is missing (ledger wired by POSTGRES_DSN)
 # 501 PROVIDER_NOT_CONFIGURED only if the model is not in the registry
 ```
+
+Without a PostgreSQL DSN no ledger is wired and the header is optional; Redis then dedupes when a key is supplied and the request proceeds without dedupe when it is not.
 
 Chat (PowerShell — do not use bash `\` line continuation):
 
@@ -204,6 +241,8 @@ $headers = @{
   Authorization = "Bearer <pat>"
   "Content-Type" = "application/json"
   "X-IBEX-Agent-ID" = "550e8400-e29b-41d4-a716-446655440000"
+  # Required while POSTGRES_DSN is set; a fresh key per logical request.
+  "Idempotency-Key" = [guid]::NewGuid().ToString()
 }
 $body = '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}'
 Invoke-RestMethod -Uri http://localhost:8080/v1/chat/completions -Method POST -Headers $headers -Body $body

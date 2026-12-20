@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Rick1330/ibex-harness/packages/canonicaljson"
+	"github.com/Rick1330/ibex-harness/packages/pgtenant"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 )
@@ -238,10 +239,11 @@ func (w *runWriter) writeSessionEvents(ctx context.Context) error {
 	return nil
 }
 
+// setOrgRLS pins the tenant role and org selector for this transaction. The
+// pin itself lives in pgtenant so there is one implementation; this keeps the
+// package's own error prefix.
 func setOrgRLS(ctx context.Context, tx *sql.Tx, orgID uuid.UUID) error {
-	_, err := tx.ExecContext(ctx,
-		`SELECT set_config('app.current_org_id', $1, true)`, orgID.String())
-	if err != nil {
+	if err := pgtenant.PinOrg(ctx, tx, orgID); err != nil {
 		return fmt.Errorf("evidenceoutbox: set org rls: %w", err)
 	}
 	return nil
@@ -545,6 +547,7 @@ func enqueueOutbox(ctx context.Context, tx *sql.Tx, w outboxWrite) (uuid.UUID, e
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("evidenceoutbox: canonicalize payload: %w", err)
 	}
+	// nosemgrep: go_sql_rule-concat-sqli -- the statement is a literal with $1-$11 placeholders; raw is a payload built by fmt.Sprintf in addProducerMetadata and passed as the $8::jsonb bound argument, never concatenated into the SQL text.
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO ibex_core.evidence_outbox (
 	id, org_id, event_id, aggregate_id, aggregate_seq, schema_version,

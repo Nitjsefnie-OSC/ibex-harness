@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import math
+import random
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -209,10 +211,18 @@ async def seed_composite_ranking_pair(
         ),
     )
     query_vec = await upsert_embedding(
-        request.store, request.session_factory, org_id=org_id, memory_id=factual_id, hotspot=opts.hotspot
+        request.store,
+        request.session_factory,
+        org_id=org_id,
+        memory_id=factual_id,
+        hotspot=opts.hotspot,
     )
     await upsert_embedding(
-        request.store, request.session_factory, org_id=org_id, memory_id=episodic_id, hotspot=opts.hotspot
+        request.store,
+        request.session_factory,
+        org_id=org_id,
+        memory_id=episodic_id,
+        hotspot=opts.hotspot,
     )
     return CompositeRankingSeed(
         org_id=org_id,
@@ -223,15 +233,38 @@ async def seed_composite_ranking_pair(
     )
 
 
+def dense_embedding(seed: int, dim: int = 1024) -> list[float]:
+    """A deterministic dense unit vector, like a real embedding.
+
+    One-hot fixtures put whole groups of rows at identical cosine distance from a query, and
+    pgvector's HNSW graph degrades under massed ties: a row inserted last can end up
+    unreachable from the entry point, so an *index* scan returns nothing while an exact scan
+    finds it. Dense vectors give every row a distinct distance, which is what production
+    embeddings look like.
+    """
+    rng = random.Random(seed)
+    vec = [rng.uniform(-1.0, 1.0) for _ in range(dim)]
+    norm = math.sqrt(sum(value * value for value in vec))
+    return [value / norm for value in vec]
+
+
 async def upsert_embedding(
     store: PgVectorStore,
     session_factory: async_sessionmaker[AsyncSession],
     *,
     org_id: UUID,
     memory_id: UUID,
-    hotspot: int,
+    hotspot: int = 0,
+    embedding: Sequence[float] | None = None,
 ) -> list[float]:
-    embedding = zero_embedding(hotspot=hotspot)
+    """Store an embedding for ``memory_id``.
+
+    ``embedding`` wins when given, which is what the graded gold set needs: its vectors are
+    weighted combinations of topic bases, not one-hot hotspots. Existing callers keep passing
+    ``hotspot`` and are unaffected. The row is recorded under the helper's fixed generation
+    (``"test"``); a test that needs a named generation writes the ``UpsertRequest`` itself.
+    """
+    vector = list(embedding) if embedding is not None else zero_embedding(hotspot=hotspot)
     async with session_factory() as session:
         await with_service_org(session, org_id)
         row = await session.execute(
@@ -246,12 +279,12 @@ async def upsert_embedding(
         UpsertRequest(
             memory_id=memory_id,
             org_id=org_id,
-            embedding=embedding,
+            embedding=vector,
             embedding_model="test",
             expected_revision=lifecycle_revision,
         )
     )
-    return embedding
+    return vector
 
 
 async def seed_agent_with_memories(
@@ -275,7 +308,9 @@ async def seed_agent_with_memories(
                 content=f"{params.content_prefix} memory {index} preference dark mode",
             ),
         )
-        await upsert_embedding(store, session_factory, org_id=org_id, memory_id=memory_id, hotspot=params.hotspot)
+        await upsert_embedding(
+            store, session_factory, org_id=org_id, memory_id=memory_id, hotspot=params.hotspot
+        )
         memory_ids.append(memory_id)
     return SeededAgent(org_id=org_id, agent_id=agent_id), memory_ids, query_vec
 
@@ -285,11 +320,6 @@ async def bulk_seed_for_plans(
     store: PgVectorStore,
 ) -> PlanSeed:
     async with session_factory() as session, session.begin():
-        await session.execute(
-            text(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
-                "SELECT set_config('app.is_service_account', 'true', true)"
-            )
-        )
         await session.execute(
             text(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
                 "TRUNCATE ibex_core.memories CASCADE"
@@ -321,7 +351,9 @@ async def bulk_seed_for_plans(
     async with session_factory() as session, session.begin():
         await with_service_org(session, seeded.org_id)
         await session.execute(
-            text("ANALYZE ibex_core.memories")  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
+            text(
+                "ANALYZE ibex_core.memories"
+            )  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
         )
     return PlanSeed(
         seeded=seeded,
@@ -334,8 +366,15 @@ def build_read_repository(
     session_factory: async_sessionmaker[AsyncSession],
     store: PgVectorStore,
     settings: Settings,
+    *,
+    rerank_client: object | None = None,
 ) -> MemoryReadRepository:
-    return MemoryReadRepository(session_factory, store, settings)
+    return MemoryReadRepository(
+        session_factory,
+        store,
+        settings,
+        rerank_client=rerank_client,  # type: ignore[arg-type]
+    )
 
 
 @asynccontextmanager

@@ -9,6 +9,20 @@ new findings/
 *.key
 secrets/
 
+# --- Per-install TLS material (infra/scripts/gen-v1-tls.sh) ---
+infra/compose/v1-single-node/certs/
+
+# --- v1-single-node generated file secrets (infra/scripts/gen-v1-secrets.sh) ---
+infra/compose/v1-single-node/secrets/
+infra/compose/v1-single-node/bootstrap/
+infra/compose/v1-single-node/.env
+# Applied redis.conf digest written by `make v1-up` (state, not a secret).
+infra/compose/v1-single-node/.redis-conf-applied
+infra/compose/v1-single-node/.redis-conf-applied.pending*
+
+# --- Local go build artifacts (build entrypoints with -o instead) ---
+/bootstrap
+
 # --- OS / editor ---
 .DS_Store
 Thumbs.db
@@ -68,6 +82,8 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # --- Test / tooling artifacts ---
+# Per-run real-stack proof artefacts (statuses and org ids only; never tokens)
+services/console/e2e/.evidence/
 coverage/
 *.log
 .cache/
@@ -86,3 +102,29 @@ services/console/CLAUDE.md
 
 # Wrangler local state (pages dev)
 .wrangler/
+
+# Nuxt build output (console and site)
+.nuxt/
+.nuxt-stale-*/
+.output/
+
+# Local tool scratch
+.zcode/
+.codacy/
+
+# Local agent and loop state (not repository content)
+LOOP.md
+STATE.md
+loop-budget.md
+loop-constraints.md
+loop-run-log.md
+safety.md
+gate.yaml
+opencode.json
+MODEL-POLICY.md
+
+# Local bundle smoke evidence (generated)
+bundle-smoke-result.json
+
+# Generated per-deployment pgBackRest repository config (credentials live in .env)
+infra/backup/pgbackrest/pgbackrest.conf

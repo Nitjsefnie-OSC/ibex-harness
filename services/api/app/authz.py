@@ -8,6 +8,7 @@ from uuid import UUID
 
 from apierror_py import INSUFFICIENT_PERMISSIONS, NOT_FOUND, SERVICE_DEGRADED
 from authclient.permissions import (
+    BILLING_READ,
     LEGAL_HOLD_MANAGE,
     OPERATOR_DELETE,
     OPERATOR_EXPORT,
@@ -16,6 +17,8 @@ from authclient.permissions import (
     OPERATOR_REPLAY,
     ORG_SETTINGS_WRITE,
     SECRET_USE,
+    TOKEN_CREATE,
+    TOKEN_REVOKE,
     USER_MANAGE,
     has_permission,
     requires_step_up,
@@ -111,6 +114,65 @@ RequireOwnerOrgSettings = Annotated[
 ]
 
 
+def assert_permission(bitmap: int, required: int) -> None:
+    """Raise 403 unless the bitmap carries the required permission bit."""
+    if not has_permission(bitmap, required):
+        raise ApiError(
+            code=INSUFFICIENT_PERMISSIONS,
+            message=INSUFFICIENT_PERMISSIONS_MSG,
+        )
+
+
+def require_permission(required: int) -> Callable[..., ValidateResult]:
+    """Require one permission bit on a bearer token without a role gate."""
+
+    def _dep(
+        token: Annotated[ValidateResult, Depends(require_token)],
+    ) -> ValidateResult:
+        assert_permission(token.permissions, required)
+        return token
+
+    return _dep
+
+
+def require_any_permission(*required: int) -> Callable[..., ValidateResult]:
+    """Require at least one of the given permission bits on a bearer token."""
+
+    def _dep(
+        token: Annotated[ValidateResult, Depends(require_token)],
+    ) -> ValidateResult:
+        if not any(has_permission(token.permissions, bit) for bit in required):
+            raise ApiError(
+                code=INSUFFICIENT_PERMISSIONS,
+                message=INSUFFICIENT_PERMISSIONS_MSG,
+            )
+        return token
+
+    return _dep
+
+
+RequireBillingRead = Annotated[
+    ValidateResult,
+    Depends(require_permission(BILLING_READ)),
+]
+# Org-management reads that carry the operator metadata bit check that bit only.
+# ``RequireOperatorMetadataRead`` also applies the operator feature gate and the
+# per-action kill switches, which govern the operator console session/SSE
+# surface (``Settings.operator_feature_enabled`` defaults to off); a bearer-token
+# management read must not be unavailable because that surface is disabled.
+RequireMetadataRead = Annotated[
+    ValidateResult,
+    Depends(require_permission(OPERATOR_METADATA_READ)),
+]
+# Token-management entry gate: either management bit admits the request; the
+# route enforces the operation-specific bit (TOKEN_CREATE vs TOKEN_REVOKE) so a
+# revoke-only token keeps working for delete and cannot create.
+RequireTokenManage = Annotated[
+    ValidateResult,
+    Depends(require_any_permission(TOKEN_CREATE, TOKEN_REVOKE)),
+]
+
+
 def require_operator_legal_hold_manage() -> Callable[..., OperatorSessionAuthorization]:
     """Require a verified browser session, owner/admin role, permission, and step-up."""
 
@@ -149,7 +211,6 @@ def require_operator_legal_hold_manage() -> Callable[..., OperatorSessionAuthori
             action=StepUpAction(
                 required_permission=LEGAL_HOLD_MANAGE,
                 action="legal_hold.manage",
-                session_id=operator.session_id,
             ),
         )
         return operator
@@ -175,7 +236,9 @@ def require_legal_hold_manage() -> Callable[..., ValidateResult]:
             ValidateResult,
             Depends(require_roles(AdminRoles, required_permission=LEGAL_HOLD_MANAGE)),
         ],
-        operator_session: Annotated[
+        # The operator session is a dependency for its side effect: verifying it
+        # sets request.state.ibex_session_id, which is what the proof binds to.
+        _operator_session: Annotated[
             OperatorSessionAuthorization | None, Depends(_maybe_operator_session)
         ] = None,
     ) -> ValidateResult:
@@ -185,7 +248,6 @@ def require_legal_hold_manage() -> Callable[..., ValidateResult]:
             action=StepUpAction(
                 required_permission=LEGAL_HOLD_MANAGE,
                 action="legal_hold.manage",
-                session_id=operator_session.session_id if operator_session else None,
             ),
         )
         return token
@@ -232,11 +294,28 @@ def assert_operator_permission(
     _assert_operator_bitmap(bitmap, required)
 
 
+def require_operator_metadata_session(
+    request: Request,
+    operator: Annotated[
+        OperatorSessionAuthorization, Depends(require_operator_session)
+    ],
+) -> OperatorSessionAuthorization:
+    """Require the operator metadata-read bit on a verified operator session."""
+    assert_operator_permission(
+        request.app.state.settings,
+        operator.permissions,
+        OPERATOR_METADATA_READ,
+    )
+    return operator
+
+
 def require_operator_permission(required: int) -> Callable[..., ValidateResult]:
     async def _dep(
         request: Request,
         token: Annotated[ValidateResult, Depends(require_token)],
-        operator_session: Annotated[
+        # Kept for its side effect: verifying the operator session sets
+        # request.state.ibex_session_id, which is what the proof binds to.
+        _operator_session: Annotated[
             OperatorSessionAuthorization | None, Depends(_maybe_operator_session)
         ] = None,
     ) -> ValidateResult:
@@ -253,7 +332,6 @@ def require_operator_permission(required: int) -> Callable[..., ValidateResult]:
                 action=StepUpAction(
                     required_permission=required,
                     action=f"operator.permission.{required}",
-                    session_id=operator_session.session_id if operator_session else None,
                 ),
             )
         return token

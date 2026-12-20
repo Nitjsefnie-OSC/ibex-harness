@@ -2,8 +2,12 @@ package config
 
 import (
 	"log/slog"
+	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Rick1330/ibex-harness/infra/testing/tlscert"
 )
 
 func validAuthConfig() Config {
@@ -15,6 +19,28 @@ func validAuthConfig() Config {
 		PostgresDSN:      "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable",
 		ValidateTokenRPM: 6000,
 		ShutdownTimeout:  30 * time.Second,
+	}
+}
+
+// setBaseAuthEnv supplies the two variables Load needs before it can reach any
+// field under test.
+func setBaseAuthEnv(t *testing.T) {
+	t.Setenv("IBEX_ENV", "development")
+	t.Setenv("POSTGRES_DSN", "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable")
+}
+
+// setJWTDurationEnv supplies the three token TTLs Load parses.
+func setJWTDurationEnv(t *testing.T) {
+	t.Setenv("JWT_ACCESS_TOKEN_TTL", "10m")
+	t.Setenv("JWT_REFRESH_TOKEN_TTL", "48h")
+	t.Setenv("JWT_STEP_UP_TOKEN_TTL", "2m")
+}
+
+// requireValid asserts the configuration passes Validate.
+func requireValid(t *testing.T, cfg Config) {
+	t.Helper()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("unexpected: %v", err)
 	}
 }
 
@@ -71,7 +97,7 @@ func TestValidate_rejectsInvalidConfig(t *testing.T) {
 }
 
 func TestLoadRejectsNonPositiveValidateTokenRPM(t *testing.T) {
-	t.Setenv("POSTGRES_DSN", "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable")
+	setBaseAuthEnv(t)
 	t.Setenv("IBEX_AUTH_VALIDATE_RPM", "0")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected error for IBEX_AUTH_VALIDATE_RPM=0")
@@ -79,18 +105,37 @@ func TestLoadRejectsNonPositiveValidateTokenRPM(t *testing.T) {
 }
 
 func TestLoadRejectsNonPositiveShutdownTimeout(t *testing.T) {
-	t.Setenv("POSTGRES_DSN", "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable")
+	setBaseAuthEnv(t)
 	t.Setenv("IBEX_SHUTDOWN_TIMEOUT", "0s")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected error for zero shutdown timeout")
 	}
 }
 
+// TestLoad_RequiresExplicitEnvironment pins the fail-closed startup rule: an
+// unset or empty IBEX_ENV must not fall back to development, because
+// validateGRPCTLS treats development as permission to serve plaintext.
+func TestLoad_RequiresExplicitEnvironment(t *testing.T) {
+	t.Setenv("IBEX_ENV", "")
+	for _, state := range []string{"empty", "unset"} {
+		t.Run(state, func(t *testing.T) {
+			if state == "unset" {
+				if err := os.Unsetenv("IBEX_ENV"); err != nil {
+					t.Fatalf("Unsetenv: %v", err)
+				}
+			}
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), "IBEX_ENV must be set explicitly") {
+				t.Fatalf("Load() error=%v, want explicit environment error", err)
+			}
+		})
+	}
+}
+
 func TestLoadFromEnvHappyPath(t *testing.T) {
-	t.Setenv("IBEX_ENV", "development")
+	setBaseAuthEnv(t)
 	t.Setenv("IBEX_SERVICE_NAME", "auth")
 	t.Setenv("OTEL_SERVICE_NAME", "auth")
-	t.Setenv("POSTGRES_DSN", "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable")
 	t.Setenv("IBEX_LOG_LEVEL", "DEBUG")
 	t.Setenv("IBEX_ARGON2_MEMORY_KIB", "65536")
 	t.Setenv("IBEX_ARGON2_TIME", "2")
@@ -112,8 +157,7 @@ func TestLoadFromEnvHappyPath(t *testing.T) {
 }
 
 func TestLoadRejectsInvalidLogLevel(t *testing.T) {
-	t.Setenv("IBEX_ENV", "development")
-	t.Setenv("POSTGRES_DSN", "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable")
+	setBaseAuthEnv(t)
 	t.Setenv("IBEX_LOG_LEVEL", "TRACE")
 
 	if _, err := Load(); err == nil {
@@ -124,19 +168,9 @@ func TestLoadRejectsInvalidLogLevel(t *testing.T) {
 func TestValidateAcceptsDefaultShape(t *testing.T) {
 	t.Parallel()
 
-	cfg := Config{
-		Environment:      "development",
-		ServiceName:      "auth",
-		Port:             "8081",
-		GRPCPort:         "9091",
-		PostgresDSN:      "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable",
-		ValidateTokenRPM: 6000,
-		ShutdownTimeout:  30 * time.Second,
-	}
+	cfg := validAuthConfig()
 
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("expected config to validate: %v", err)
-	}
+	requireValid(t, cfg)
 }
 
 func TestListenAddress(t *testing.T) {
@@ -161,9 +195,7 @@ func TestValidate_CredentialsMasterKey(t *testing.T) {
 		t.Parallel()
 		cfg := validAuthConfig()
 		cfg.CredentialsMasterKey = ""
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("unexpected: %v", err)
-		}
+		requireValid(t, cfg)
 	})
 	t.Run("rejects_invalid_base64", func(t *testing.T) {
 		t.Parallel()
@@ -177,9 +209,7 @@ func TestValidate_CredentialsMasterKey(t *testing.T) {
 		t.Parallel()
 		cfg := validAuthConfig()
 		cfg.CredentialsMasterKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("unexpected: %v", err)
-		}
+		requireValid(t, cfg)
 	})
 }
 
@@ -196,9 +226,7 @@ func TestValidate_TOTPSessionConfig(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
 		t.Parallel()
 		cfg := base
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("unexpected: %v", err)
-		}
+		requireValid(t, cfg)
 	})
 	t.Run("missing_master", func(t *testing.T) {
 		t.Parallel()
@@ -237,9 +265,7 @@ func TestValidate_TOTPSessionConfig(t *testing.T) {
 		cfg := validAuthConfig()
 		cfg.TOTPEnabled = false
 		cfg.JWTPrivateKeyPEM = ""
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("unexpected: %v", err)
-		}
+		requireValid(t, cfg)
 	})
 }
 
@@ -266,21 +292,29 @@ func TestValidate_AuthServiceTokenRequiredOutsideDevelopment(t *testing.T) {
 			if err := cfg.Validate(); err == nil {
 				t.Fatal("expected missing AuthService token error")
 			}
-			cfg.AuthServiceToken = "service-secret"
+			cfg.AuthLifecycleToken = "lifecycle-secret"
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("a lifecycle token alone must not satisfy the split")
+			}
+			cfg.AuthIssueToken = "issue-secret"
 			cfg.PolicySigningKeyPEM = policySigningPEM(t)
+			pair := tlscert.Generate(t, t.TempDir(), tlscert.Options{})
+			cfg.GRPCTLSCertFile = pair.CertFile
+			cfg.GRPCTLSKeyFile = pair.KeyFile
 			if err := cfg.Validate(); err != nil {
 				t.Fatalf("configured service token should validate: %v", err)
+			}
+			cfg.AuthIssueToken = cfg.AuthLifecycleToken
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("one value cannot hold both service-token authorities")
 			}
 		})
 	}
 }
 
 func TestLoad_JWTDurationOverrides(t *testing.T) {
-	t.Setenv("IBEX_ENV", "development")
-	t.Setenv("POSTGRES_DSN", "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable")
-	t.Setenv("JWT_ACCESS_TOKEN_TTL", "10m")
-	t.Setenv("JWT_REFRESH_TOKEN_TTL", "48h")
-	t.Setenv("JWT_STEP_UP_TOKEN_TTL", "2m")
+	setBaseAuthEnv(t)
+	setJWTDurationEnv(t)
 	t.Setenv("IBEX_AUTH_TOTP_ENABLED", "false")
 	t.Setenv("IBEX_CREDENTIALS_MASTER_KEY_ID", "  ")
 	cfg, err := Load()
@@ -302,11 +336,8 @@ func TestLoad_JWTDurationOverrides(t *testing.T) {
 }
 
 func TestLoad_JWTDurationRejects(t *testing.T) {
-	t.Setenv("IBEX_ENV", "development")
-	t.Setenv("POSTGRES_DSN", "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable")
-	t.Setenv("JWT_ACCESS_TOKEN_TTL", "10m")
-	t.Setenv("JWT_REFRESH_TOKEN_TTL", "48h")
-	t.Setenv("JWT_STEP_UP_TOKEN_TTL", "2m")
+	setBaseAuthEnv(t)
+	setJWTDurationEnv(t)
 
 	t.Setenv("JWT_ACCESS_TOKEN_TTL", "0s")
 	if _, err := Load(); err == nil {
@@ -325,8 +356,7 @@ func TestLoad_JWTDurationRejects(t *testing.T) {
 }
 
 func TestLoad_TOTPEnabledRequiresJWTFields(t *testing.T) {
-	t.Setenv("IBEX_ENV", "development")
-	t.Setenv("POSTGRES_DSN", "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable")
+	setBaseAuthEnv(t)
 	t.Setenv("IBEX_AUTH_TOTP_ENABLED", "true")
 	t.Setenv("IBEX_CREDENTIALS_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	t.Setenv("JWT_PRIVATE_KEY_PEM", "")
@@ -338,7 +368,7 @@ func TestLoad_TOTPEnabledRequiresJWTFields(t *testing.T) {
 }
 
 func TestParseLogLevelViaLoad(t *testing.T) {
-	t.Setenv("POSTGRES_DSN", "postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable")
+	setBaseAuthEnv(t)
 	for _, level := range []string{"INFO", "WARN", "WARNING", "ERROR", "debug"} {
 		t.Setenv("IBEX_LOG_LEVEL", level)
 		if _, err := Load(); err != nil {

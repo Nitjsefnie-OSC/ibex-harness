@@ -25,7 +25,8 @@ type OrgOverrideSet struct {
 	AgentRPM map[uuid.UUID]int64
 }
 
-// ConfigStore loads rate_limit_overrides with RLS org context or service account.
+// ConfigStore loads rate_limit_overrides: per-org under RLS, full poll through
+// the cross-tenant snapshot definer.
 type ConfigStore struct {
 	db     *sql.DB
 	tracer trace.Tracer
@@ -39,22 +40,38 @@ func NewConfigStore(db *sql.DB) (*ConfigStore, error) {
 	return &ConfigStore{db: db, tracer: otel.Tracer("ibex-ratelimit")}, nil
 }
 
+// configStatement is one statement a load runs before its read, with the label
+// its failure is reported under.
+type configStatement struct {
+	label string
+	query string
+	args  []any
+}
+
 type loadOverridesParams struct {
-	spanName       string
-	setConfigSQL   string
-	setConfigArgs  []any
-	setConfigLabel string
-	query          string
-	queryArgs      []any
+	spanName  string
+	pre       []configStatement
+	query     string
+	queryArgs []any
 }
 
 // LoadOrg returns overrides for one org under app.current_org_id RLS.
+//
+// The capability logins are NOINHERIT and hold no table grant of their own, so
+// the org GUC alone is not enough: the read runs as ibex_app for this
+// transaction, exactly like packages/billing. Without the role pin a capability
+// DSN fails the read with SQLSTATE 42501.
 func (s *ConfigStore) LoadOrg(ctx context.Context, orgID uuid.UUID) (OrgOverrideSet, error) {
 	set, err := s.loadOverrides(ctx, loadOverridesParams{
-		spanName:       "ConfigStore.LoadOrg",
-		setConfigSQL:   `SELECT set_config('app.current_org_id', $1, true)`,
-		setConfigArgs:  []any{orgID.String()},
-		setConfigLabel: "set rls",
+		spanName: "ConfigStore.LoadOrg",
+		pre: []configStatement{
+			{label: "set tenant role", query: `SET LOCAL ROLE ibex_app`},
+			{
+				label: "set rls",
+				query: `SELECT set_config('app.current_org_id', $1, true)`,
+				args:  []any{orgID.String()},
+			},
+		},
 		query: `
 		SELECT org_id, agent_id::text, requests_per_minute
 		FROM ibex_core.rate_limit_overrides
@@ -67,15 +84,17 @@ func (s *ConfigStore) LoadOrg(ctx context.Context, orgID uuid.UUID) (OrgOverride
 	return set[orgID], nil
 }
 
-// LoadAll returns all overrides using app.is_service_account (full poll).
+// LoadAll returns all overrides for the full poll. It is genuinely
+// cross-tenant, so it reads through the ibex_core.rate_limit_overrides_snapshot
+// definer: the runtime login has EXECUTE on it and the tenant role does not.
+// No role pin is used, because a pin would drop the caller to ibex_app and
+// lose the definer's cross-tenant reach.
 func (s *ConfigStore) LoadAll(ctx context.Context) (map[uuid.UUID]OrgOverrideSet, error) {
 	return s.loadOverrides(ctx, loadOverridesParams{
-		spanName:       "ConfigStore.LoadAll",
-		setConfigSQL:   `SELECT set_config('app.is_service_account', 'true', true)`,
-		setConfigLabel: "set service account",
+		spanName: "ConfigStore.LoadAll",
 		query: `
-		SELECT org_id, agent_id::text, requests_per_minute
-		FROM ibex_core.rate_limit_overrides`,
+		SELECT org_id, agent_id, requests_per_minute
+		FROM ibex_core.rate_limit_overrides_snapshot()`,
 	})
 }
 
@@ -94,8 +113,14 @@ func (s *ConfigStore) loadOverrides(ctx context.Context, p loadOverridesParams) 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, p.setConfigSQL, p.setConfigArgs...); err != nil {
-		return nil, recordConfigStoreErr(span, fmt.Errorf("ratelimit: %s: %w", p.setConfigLabel, err))
+	if p.pre != nil {
+		for _, statement := range p.pre {
+			if _, err := tx.ExecContext(ctx, statement.query, statement.args...); err != nil {
+				return nil, recordConfigStoreErr(
+					span, fmt.Errorf("ratelimit: %s: %w", statement.label, err),
+				)
+			}
+		}
 	}
 	set, err := scanOverrides(ctx, tx, p.query, p.queryArgs...)
 	if err != nil {

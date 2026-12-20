@@ -23,7 +23,7 @@ It prioritizes:
 - context ↔ memory/redis/postgres/embedder
 - services ↔ postgres/redis/clickhouse/minio
 - workers ↔ queues/dependencies
-- dashboard ↔ API/auth/session cookies
+- Console BFF ↔ API/auth/session cookies
 
 ---
 
@@ -55,16 +55,16 @@ curl -s http://localhost:8000/v1/ready  || echo "api not ready"
 docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
 
 # Postgres
-docker exec -it ibex-postgres psql -U ibex -d ibex -c "SELECT 1;"
+docker exec -it ibex-dev-postgres psql -U ibex -d ibex -c "SELECT 1;"
 
 # Redis
-docker exec -it ibex-redis redis-cli PING
+docker exec -it ibex-dev-redis redis-cli PING
 
 # ClickHouse
-curl -s "http://localhost:8123/ping" && echo "clickhouse ok"
+curl -fsS "http://localhost:8123/ping" && echo "clickhouse ok"
 
 # MinIO
-curl -s "http://localhost:9000/minio/health/live" && echo "minio ok"
+curl -fsS "http://localhost:9100/minio/health/live" && echo "minio ok"
 ```
 
 ### 2.4 Check logs with correlation IDs
@@ -90,13 +90,15 @@ Symptoms:
 
 Fix:
 
-1. Check `.env` file for that service (untracked):
-   - `services/<service>/.env`
+1. Confirm the variable is present in the **process environment** of the service. Services read the environment only:
+   they do **not** auto-load a `.env` file from the repository or the service directory. Export the value in your shell
+   or inject it through your process manager.
 2. Compare against:
-   - `.env.example` (root)
-   - `services/<service>/.env.example`
+   - `services/<service>/.env.example` (there is **no root `.env.example`**)
    - `engineering/ENVIRONMENT_VARIABLES.md`
-3. Ensure you didn’t put secrets into `NEXT_PUBLIC_*` (dashboard).
+3. Dev Docker Compose is the one exception: the Make targets pass
+   `infra/compose/dev/.env.example` to `docker compose --env-file`. Values exported in your shell override that file.
+4. Ensure you did not put secrets into any public browser variable; the Console keeps credentials in the server-only BFF.
 
 Best practice:
 
@@ -209,7 +211,7 @@ Fix:
 - Ensure Redis Stack features exist if used (Bloom/Cuckoo):
 
 ```bash
-docker exec -it ibex-redis redis-cli MODULE LIST
+docker exec -it ibex-dev-redis redis-cli MODULE LIST
 ```
 
 If Lua scripts are missing:
@@ -223,7 +225,7 @@ If Lua scripts are missing:
 
 Symptoms:
 
-- traces not visible in dashboard
+- traces not visible in Console
 - billing events missing
 - ClickHouse connection failures
 
@@ -262,7 +264,7 @@ Root causes:
 Symptoms:
 
 - proxy or API returns 401
-- dashboard shows login loop
+- Console shows login loop
 
 Checklist:
 
@@ -577,21 +579,36 @@ Fix:
 
 ---
 
-## 9) Dashboard Issues (Next.js)
+## 9) Console Issues (Nuxt 4 + Nitro)
 
 ### 9.1 “Server/client boundary errors”
 
 Symptoms:
 
-- “Cannot access process.env in client component”
-- “Module not found: fs” (server-only module pulled into client)
-- hydration errors
+- `process.env` is undefined in the browser
+- a Node built-in (`fs`, `crypto`) is pulled into the client bundle
+- hydration mismatch warnings after the first render
 
 Fix:
 
-- ensure `"use client"` only in leaf components
-- move server-only API calls to server components
-- isolate client hooks in `hooks/` and client components only
+- keep server-only values in `server/` or in `runtimeConfig` without `public`; only `runtimeConfig.public` and `NUXT_PUBLIC_*` reach the browser
+- never import `server/` from `app/`; move the read behind a `/api/operator/*` route
+- hydrate only leaf interactive components; do not read `window`, `document`, or locale-dependent time during setup
+- if a live read fails, render the unavailable state instead of falling back to fixtures
+
+### 9.3 “Preview fixture appears on a live surface”
+
+Symptoms:
+
+- a live page renders illustrative rows
+- `pnpm --filter @ibex/console check:surfaces` or the preview-policy test fails
+
+Fix:
+
+- preview fixtures live in `app/lib/*-preview.ts` and are registered in `app/lib/preview-fixtures.ts`
+- only preview surface components may import them; the shared shell, layouts, and live pages must not
+- a live read fails closed; use `?demo=0` to force that path locally
+- run `pnpm --filter @ibex/console check:surfaces` before committing
 
 ---
 
@@ -599,7 +616,7 @@ Fix:
 
 Symptoms:
 
-- dashboard keeps redirecting to login
+- Console keeps redirecting to login
 - refresh token rotation broken
 
 Checklist:
@@ -607,13 +624,14 @@ Checklist:
 - cookie domain/path settings correct?
 - CSRF secret present in server config?
 - JWT issuer/audience match?
-- key rotation keyset includes active key?
+- Auth and API configured with the same active signing key and `kid` (`JWT_KEY_ID`, default `v1`); replace the API public PEM with the single new public key (do not append old keys as grace; no supported previous-key grace window)?
 
 Debug:
 
 - inspect network calls (401 vs 403)
 - check server logs for JWT verification errors
-- validate `kid` header matches keyset
+- validate `kid` header matches the configured `JWT_KEY_ID` and the token verifies with the configured public key
+- after a signing-key rotation, expect existing sessions/refresh tokens to require re-authentication (see [runbooks/RUNBOOK-credential-rotation.md](runbooks/RUNBOOK-credential-rotation.md))
 
 ---
 
@@ -705,7 +723,7 @@ Escalate if:
 
 ### P3 Non-blocking issues
 
-- minor dashboard UI issues
+- minor Console UI issues
 - low-severity drift alert noise
 - analytics delays during ClickHouse issues
 

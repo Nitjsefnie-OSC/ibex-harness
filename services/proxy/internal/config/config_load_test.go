@@ -71,20 +71,107 @@ func baseLoadCases() []loadCase {
 }
 
 func contextFlagLoadCases() []loadCase {
+	cases := contextEnabledLoadCases()
+	cases = append(cases, contextColocatedLoadCases()...)
+	return append(cases, contextEmbedMetadataLoadCases()...)
+}
+
+func contextEnabledLoadCases() []loadCase {
 	return []loadCase{
 		{
 			name: "context enabled true",
 			env: map[string]string{
-				"IBEX_ENV":             "development",
-				"IBEX_CONTEXT_ENABLED": "true",
+				"IBEX_ENV":                        "development",
+				"IBEX_CONTEXT_ENABLED":            "true",
+				"IBEX_CONTEXT_GRPC_SERVICE_TOKEN": testContextServiceToken,
 			},
 			check: func(t *testing.T, cfg Config) {
 				t.Helper()
 				if !cfg.ContextEnabled {
 					t.Fatal("ContextEnabled = false, want true")
 				}
+				if cfg.ContextGRPCServiceToken != testContextServiceToken {
+					t.Fatal("ContextGRPCServiceToken was not loaded from IBEX_CONTEXT_GRPC_SERVICE_TOKEN")
+				}
 			},
 		},
+		{
+			name:    "context enabled without service token",
+			env:     map[string]string{"IBEX_ENV": "development", "IBEX_CONTEXT_ENABLED": "true"},
+			wantErr: true,
+		},
+		{
+			name: "context enabled outside development and test",
+			env: map[string]string{
+				"IBEX_ENV":                        "staging",
+				"REDIS_URL":                       "redis://127.0.0.1:6379/0",
+				"IBEX_CONTEXT_ENABLED":            "true",
+				"IBEX_CONTEXT_GRPC_SERVICE_TOKEN": testContextServiceToken,
+			},
+			wantErr: true,
+		},
+		{
+			name: "context disabled needs no service token",
+			env: map[string]string{
+				"IBEX_ENV":             "development",
+				"IBEX_CONTEXT_ENABLED": "false",
+			},
+			check: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if cfg.ContextEnabled {
+					t.Fatal("ContextEnabled = true, want false")
+				}
+				if cfg.ContextGRPCServiceToken != "" {
+					t.Fatal("ContextGRPCServiceToken must stay empty when unset")
+				}
+			},
+		},
+		{
+			name:    "invalid context enabled",
+			env:     map[string]string{"IBEX_ENV": "development", "IBEX_CONTEXT_ENABLED": "maybe"},
+			wantErr: true,
+		},
+	}
+}
+
+func contextColocatedLoadCases() []loadCase {
+	return []loadCase{
+		{
+			name: "context colocated true",
+			env: map[string]string{
+				"IBEX_ENV":               "development",
+				"IBEX_CONTEXT_COLOCATED": "true",
+			},
+			check: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if !cfg.ContextColocated {
+					t.Fatal("ContextColocated = false, want true")
+				}
+			},
+		},
+		{
+			name: "context colocated false",
+			env: map[string]string{
+				"IBEX_ENV":               "development",
+				"IBEX_CONTEXT_COLOCATED": "false",
+			},
+			check: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if cfg.ContextColocated {
+					t.Fatal("ContextColocated = true, want false")
+				}
+			},
+		},
+		{
+			name:    "invalid context colocated",
+			env:     map[string]string{"IBEX_ENV": "development", "IBEX_CONTEXT_COLOCATED": "maybe"},
+			wantErr: true,
+		},
+	}
+}
+
+func contextEmbedMetadataLoadCases() []loadCase {
+	return []loadCase{
 		{
 			name: "context embed metadata true",
 			env: map[string]string{
@@ -97,11 +184,6 @@ func contextFlagLoadCases() []loadCase {
 					t.Fatal("ContextEmbedMetadata = false, want true")
 				}
 			},
-		},
-		{
-			name:    "invalid context enabled",
-			env:     map[string]string{"IBEX_ENV": "development", "IBEX_CONTEXT_ENABLED": "maybe"},
-			wantErr: true,
 		},
 		{
 			name:    "invalid context embed metadata",
@@ -179,6 +261,15 @@ func TestLoad_RejectsRemovedModelPolicyPassthrough(t *testing.T) {
 	}
 }
 
+func TestLoad_RejectsInvalidContextColocated(t *testing.T) {
+	t.Setenv("IBEX_ENV", "development")
+	t.Setenv("IBEX_CONTEXT_COLOCATED", "maybe")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "IBEX_CONTEXT_COLOCATED") {
+		t.Fatalf("Load() error=%v, want error naming IBEX_CONTEXT_COLOCATED", err)
+	}
+}
+
 func TestLoad_RequiresExplicitEnvironment(t *testing.T) {
 	t.Setenv("IBEX_ENV", "")
 	for _, state := range []string{"empty", "unset"} {
@@ -193,5 +284,53 @@ func TestLoad_RequiresExplicitEnvironment(t *testing.T) {
 				t.Fatalf("Load() error=%v, want explicit environment error", err)
 			}
 		})
+	}
+}
+
+func TestLoad_ToolEgress(t *testing.T) {
+	cases := []loadCase{
+		{
+			name: "defaults to off",
+			env:  map[string]string{"IBEX_ENV": "development"},
+			check: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if cfg.ToolEgress != "off" || len(cfg.ToolAllowlist) != 0 {
+					t.Fatalf("ToolEgress=%q allowlist=%v, want off and empty", cfg.ToolEgress, cfg.ToolAllowlist)
+				}
+			},
+		},
+		{
+			name: "allowlist parses and trims names",
+			env: map[string]string{
+				"IBEX_ENV":            "development",
+				"IBEX_TOOL_EGRESS":    "allowlist",
+				"IBEX_TOOL_ALLOWLIST": " weather , search ,, ",
+			},
+			check: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if cfg.ToolEgress != "allowlist" {
+					t.Fatalf("ToolEgress=%q", cfg.ToolEgress)
+				}
+				if len(cfg.ToolAllowlist) != 2 {
+					t.Fatalf("ToolAllowlist=%v, want two entries", cfg.ToolAllowlist)
+				}
+				if cfg.ToolAllowlist[0] != "weather" || cfg.ToolAllowlist[1] != "search" {
+					t.Fatalf("ToolAllowlist=%v, want [weather search]", cfg.ToolAllowlist)
+				}
+			},
+		},
+		{
+			name:    "allowlist without names is a configuration error",
+			env:     map[string]string{"IBEX_ENV": "development", "IBEX_TOOL_EGRESS": "allowlist"},
+			wantErr: true,
+		},
+		{
+			name:    "unknown mode is rejected",
+			env:     map[string]string{"IBEX_ENV": "development", "IBEX_TOOL_EGRESS": "block-everything"},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { runLoadCase(t, tc) })
 	}
 }

@@ -6,7 +6,7 @@ endif
 
 DEV_TOOL := infra/scripts/dev-tool.sh
 
-.PHONY: help setup setup-check check check-tools env-doctor stack-init readiness lint-docs lint-go security-scan repo-guards proto-lint proto-breaking proto-gen proto-test proto-test-integration test-integration test-integration-auth test-embedder test-mcp-memory test-memory test-memory-integration test-worker test-worker-integration test-clickhouse-migrate test-clickhouse-migrate-integration coverage-embedder-gate coverage-mcp-memory-gate coverage-memory-gate coverage-worker-gate memory-bench memory-bench-smoke coverage-report coverage-gate coverage-responsepipeline-gate compose-dev-up compose-dev-down compose-dev-reset compose-dev-logs compose-dev-ps compose-test-up compose-test-down observability-up observability-down observability-smoke observability-traffic observability-live-verify db-migrate db-migrate-down db-version db-seed db-repair-token-fks clickhouse-migrate clickhouse-migrate-down clickhouse-version dev-smoke dev-smoke-live e2e-wave2b-token-fks e2e-phase25 e2e-smoke-p3-memory e2e-smoke-p3.5 verify-phase15 verify-phase25 mcp-conformance worker-dev worker-beat-dev worker-ping
+.PHONY: help setup setup-check check check-tools env-doctor stack-init readiness lint-docs lint-go security-scan repo-guards check-schema-doc reproducibility-check slo-rules-check proto-lint proto-breaking api-breaking proto-gen proto-test proto-test-integration test-integration test-integration-auth test-embedder test-authclient test-mcp-memory test-memory test-memory-integration test-worker test-worker-integration test-clickhouse-migrate test-clickhouse-migrate-integration coverage-embedder-gate coverage-mcp-memory-gate coverage-memory-gate coverage-worker-gate memory-bench memory-bench-smoke coverage-report coverage-gate coverage-responsepipeline-gate compose-dev-up compose-dev-down compose-dev-reset compose-dev-logs compose-dev-ps compose-test-up compose-test-down observability-up observability-down observability-smoke observability-traffic observability-live-verify alert-delivery-test db-migrate db-migrate-down db-version db-seed db-repair-token-fks clickhouse-migrate clickhouse-migrate-down clickhouse-version dev-smoke dev-smoke-live e2e-wave2b-token-fks e2e-phase25 e2e-smoke-p3-memory e2e-smoke-p3.5 verify-phase15 verify-phase25 mcp-conformance worker-dev worker-beat-dev worker-ping v1-secrets v1-up v1-down v1-migrate v1-provision v1-logs v1-ps v1-bootstrap-pat v1-smoke v1-backup v1-restore v1-pitr test-v1-redis-rotation
 
 help: ## Show available commands
 	@"$(BASH)" "$(DEV_TOOL)" help
@@ -50,12 +50,26 @@ security-scan: ## Run gitleaks locally if installed
 
 repo-guards: ## Run repository layout and hygiene guards
 	@"$(BASH)" "$(DEV_TOOL)" repo-guards
+	python3 infra/scripts/check-schema-doc.py
+
+check-schema-doc: ## Fail when engineering/DATABASE_SCHEMA.md drifts from the Postgres migrations
+	python3 infra/scripts/check-schema-doc.py
+	python3 infra/scripts/test_check_schema_doc.py
+
+reproducibility-check: ## Fail when a published benchmark artifact cannot support its claim
+	@"$(BASH)" "$(DEV_TOOL)" reproducibility-check
+
+slo-rules-check: ## Validate Prometheus rules, SLO alert severity/runbook coverage, and the synthetic burn
+	@"$(BASH)" infra/scripts/slo-rules-check.sh
 
 proto-lint: ## Run Buf lint for protobuf contracts
 	@"$(BASH)" "$(DEV_TOOL)" proto-lint
 
 proto-breaking: ## Run Buf breaking checks against main
 	@"$(BASH)" "$(DEV_TOOL)" proto-breaking
+
+api-breaking: ## Diff the OpenAPI snapshot against a git baseline (BASE=origin/main; a tag selects release mode)
+	@"$(BASH)" "$(DEV_TOOL)" api-breaking '$(subst ','\'',$(if $(value BASE),$(value BASE),origin/main))'
 
 proto-gen: ## Generate protobuf stubs locally (output gitignored)
 	@"$(BASH)" "$(DEV_TOOL)" proto-gen
@@ -75,11 +89,20 @@ test-integration-auth: ## Run AuthService-backed auth/proxy integration tests
 test-embedder: ## Run Python embedder service unit tests (services/embedder)
 	@"$(BASH)" infra/scripts/embedder-test-ci.sh
 
+test-authclient: ## Run shared authclient package unit tests (packages/authclient)
+	@"$(BASH)" infra/scripts/authclient-test-ci.sh
+
 test-memory: ## Run Python memory service unit tests (services/memory)
 	@"$(BASH)" infra/scripts/memory-test-ci.sh
 
 test-memory-integration: ## Run memory PgVectorStore integration tests (needs Postgres + migrate)
 	@"$(BASH)" infra/scripts/memory-integration-test-ci.sh
+
+test-release-manifest: ## Run release manifest generator tests
+	uv run --no-project --no-build --with-requirements infra/scripts/release-manifest-test-requirements.txt python3 infra/scripts/test_release_manifest.py
+
+bundle-smoke: ## Run the memory-context bundle smoke (Docker/Podman required)
+	bash infra/scripts/bundle-smoke.sh
 
 test-worker: ## Run Python worker service unit tests (services/worker)
 	@"$(BASH)" infra/scripts/worker-test-ci.sh
@@ -145,6 +168,155 @@ compose-test-up: ## Start minimal test dependencies
 compose-test-down: ## Stop minimal test dependencies
 	@"$(BASH)" "$(DEV_TOOL)" compose-test-down
 
+v1-secrets: ## Generate the v1-single-node .env and file secrets (never prints values)
+	@set -e; \
+		redis_conf="$${IBEX_V1_SECRETS_DIR:-infra/compose/v1-single-node/secrets}/redis.conf"; \
+		env_file="$${IBEX_V1_ENV_FILE:-infra/compose/v1-single-node/.env}"; \
+		applied="$$(dirname "$$env_file")/.redis-conf-applied"; \
+		"$(BASH)" infra/scripts/gen-v1-secrets.sh; \
+		if [ ! -s "$$redis_conf" ]; then echo 'redis.conf missing after generation' >&2; exit 1; fi; \
+		active=$$(sha256sum "$$redis_conf" | awk '{print $$1}'); \
+		recorded=$$(cat "$$applied" 2>/dev/null || true); \
+		if [ -n "$$active" ] && [ -n "$$recorded" ] && [ "$$active" != "$$recorded" ]; then \
+			echo 'redis.conf changed; a running redis keeps the previous password until make v1-up applies it'; \
+		fi
+
+test-v1-redis-rotation: ## Test the redis.conf rotation recreate logic with fake hooks
+	@"$(BASH)" infra/scripts/test-v1-redis-rotation.sh
+
+v1-up: ## Start the v1-single-node supported profile and wait for every service
+	@# Idempotent: creates .env when absent, fills missing secrets, and never
+	@# overwrites a non-empty value without --force. Images are rebuilt so an
+	@# upgrade cannot run the previous checkout's binaries or embedded migrations.
+	@# IBEX_V1_SKIP_BUILD=1 skips that rebuild: the rollback path retags recorded
+	@# image IDs and a rebuild would replace the images being recovered. The
+	@# flag is honoured here and by `v1 up`, so a documented skip actually skips.
+	@# The redis.conf rotation state is durable across the two supported
+	@# invocations (`make v1-secrets` then `make v1-up`, or `make v1-up` alone).
+	@# The applied digest lives next to the generated `.env`, outside the secrets
+	@# directory the generator sweeps to 0444, so the next start can rewrite it.
+	@# A changed active digest forces one recreate; a running redis with no
+	@# digest is treated as changed rather than trusted. The build runs before
+	@# the recreate so a missing image cannot fail the targeted start.
+	@# Capture the digest after the build and immediately before the containers
+	@# start: that is the file redis loads. The marker is written only from this
+	@# value, and only when the file is unchanged after startup, so a rotation
+	@# during the build is recorded and one during startup forces a recreate.
+	@set -e; \
+		redis_conf="$${IBEX_V1_SECRETS_DIR:-infra/compose/v1-single-node/secrets}/redis.conf"; \
+		env_file="$${IBEX_V1_ENV_FILE:-infra/compose/v1-single-node/.env}"; \
+		applied="$$(dirname "$$env_file")/.redis-conf-applied"; \
+		case "$$applied" in "$$(dirname "$$redis_conf")"/*) \
+			echo 'applied digest must not live in the secrets directory' >&2; exit 1 ;; esac; \
+		"$(BASH)" infra/scripts/gen-v1-secrets.sh; \
+		if [ ! -s "$$redis_conf" ]; then echo 'redis.conf missing after generation; refusing to start' >&2; exit 1; fi; \
+		recorded=$$(cat "$$applied" 2>/dev/null || true); \
+		certs="$${IBEX_V1_CERTS_DIR:-infra/compose/v1-single-node/certs}"; \
+		if [ -f "$$certs/.certificates-changed" ]; then \
+			echo 'certificate material changed; restarting the profile'; \
+			"$(BASH)" "$(DEV_TOOL)" v1 down; \
+			rm -f "$$certs/.certificates-changed"; \
+		fi; \
+		if [ "$${IBEX_V1_SKIP_BUILD:-0}" = "1" ]; then \
+			echo 'IBEX_V1_SKIP_BUILD=1: reusing existing images (no build)'; \
+		else \
+			"$(BASH)" "$(DEV_TOOL)" v1 build; \
+		fi; \
+		active=$$(sha256sum "$$redis_conf" | awk '{print $$1}'); \
+		pending="$$applied.pending.$$PPID"; \
+		find "$$(dirname "$$applied")" -maxdepth 1 -name '.redis-conf-applied.pending.*' -mtime +0 -delete 2>/dev/null || true; \
+		( umask 077; printf '%s\n' "$$active" > "$$pending" ); \
+		recreate=0; \
+		if [ -n "$$active" ] && [ -n "$$recorded" ] && [ "$$active" != "$$recorded" ]; then \
+			recreate=1; \
+		elif [ -n "$$active" ] && [ -z "$$recorded" ] \
+			&& "$(BASH)" "$(DEV_TOOL)" v1 ps -q redis 2>/dev/null | grep -q .; then \
+			echo 'redis is running without an applied digest; recreating redis'; \
+			recreate=1; \
+		fi; \
+		if [ "$$recreate" = 1 ]; then \
+			echo 'redis configuration changed; recreating redis'; \
+			"$(BASH)" "$(DEV_TOOL)" v1 up --no-build -d --force-recreate redis; \
+		fi
+	@"$(BASH)" "$(DEV_TOOL)" v1 up -d
+	@"$(BASH)" "$(DEV_TOOL)" v1 wait
+	@# Arm WAL archiving. Idempotent, and soft on purpose: a repository outage
+	@# must not stop the profile from serving. A failed arm is printed as a
+	@# warning; `make v1-backup-init` is the strict check.
+	@"$(BASH)" "$(DEV_TOOL)" v1 backup-init --soft
+	@"$(BASH)" "$(DEV_TOOL)" v1 url
+	@# O06: the URL check only proves the edge answers a static string. Follow it
+	@# with an authenticated request. `v1 smoke` exits 4 when it skipped because
+	@# the one-time PAT was already consumed; that single code is mapped here to a
+	@# printed warning so a re-run of the start stays usable. Every other failure
+	@# (1 = the profile was probed and failed) propagates. make v1-smoke runs the
+	@# same check strictly and fails on 4, so a skip is never a silent pass.
+	@rc=0; "$(BASH)" "$(DEV_TOOL)" v1 smoke --from-up || rc=$$?; \
+	 if [ "$$rc" = 4 ]; then \
+	   echo 'WARNING: authenticated v1 liveness is UNPROVEN on this run (smoke skipped: no readable bootstrap PAT). Restore the PAT and run make v1-smoke to prove it.'; \
+	   exit 0; \
+	 fi; \
+	 exit $$rc
+	@# Promote the captured digest only when redis.conf is byte-identical after
+	@# startup. If it changed, the loaded configuration is unknown, so the marker
+	@# is removed and the next start recreates redis. Temp+rename replaces a 0444
+	@# marker; the state file stays 0600. The snapshot is per invocation (PPID), so
+	@# overlapping starts cannot remove each other's file.
+	@set -e; \
+		env_file="$${IBEX_V1_ENV_FILE:-infra/compose/v1-single-node/.env}"; \
+		applied="$$(dirname "$$env_file")/.redis-conf-applied"; \
+		pending="$$applied.pending.$$PPID"; \
+		redis_conf="$${IBEX_V1_SECRETS_DIR:-infra/compose/v1-single-node/secrets}/redis.conf"; \
+		if [ ! -s "$$pending" ]; then echo 'the pre-start redis.conf digest is missing; refusing to record one' >&2; exit 1; fi; \
+		pre=$$(cat "$$pending"); \
+		post=$$(sha256sum "$$redis_conf" 2>/dev/null | awk '{print $$1}'); \
+		if [ -z "$$pre" ] || [ "$$pre" != "$$post" ]; then \
+			echo 'redis.conf changed while the profile was starting; the loaded configuration is unknown, so the next start recreates redis'; \
+			rm -f "$$applied" "$$pending"; \
+			exit 0; \
+		fi; \
+		tmp="$$(mktemp "$$(dirname "$$applied")/.redis-conf-applied.XXXXXX")"; \
+		trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+		cp "$$pending" "$$tmp"; \
+		chmod 0600 "$$tmp"; \
+		mv -f "$$tmp" "$$applied"; \
+		rm -f "$$pending"
+
+v1-bootstrap-pat: ## Print the one-time bootstrap PAT from the host bind mount
+	@"$(BASH)" "$(DEV_TOOL)" v1 bootstrap-pat
+
+v1-down: ## Stop the v1-single-node profile (volumes are preserved)
+	@"$(BASH)" "$(DEV_TOOL)" v1 down
+
+v1-migrate: ## Run the one-shot v1-single-node Postgres migration service
+	@"$(BASH)" "$(DEV_TOOL)" v1 migrate
+
+v1-provision: ## Re-run the v1-single-node capability-login provisioning one-shot
+	@# Repair path: migrate is idempotent and provision rewrites every verifier, so
+	@# this recovers a profile whose credential write failed without a teardown.
+	@"$(BASH)" "$(DEV_TOOL)" v1 provision
+
+v1-logs: ## Tail v1-single-node logs (SERVICE=<name> for one service)
+	@"$(BASH)" "$(DEV_TOOL)" v1 logs $(if $(SERVICE),$(SERVICE),)
+
+v1-ps: ## Show v1-single-node service status
+	@"$(BASH)" "$(DEV_TOOL)" v1 ps
+
+v1-smoke: ## Prove the v1 profile with an authenticated edge request (O06)
+	@"$(BASH)" "$(DEV_TOOL)" v1 smoke
+
+v1-backup: ## Back up the v1-single-node Postgres with pgBackRest (TYPE=full|diff|incr|check)
+	@"$(BASH)" "$(DEV_TOOL)" v1 backup "$(if $(TYPE),$(TYPE),full)"
+
+v1-backup-init: ## Create/verify the pgBackRest stanza and repository (idempotent, strict)
+	@"$(BASH)" "$(DEV_TOOL)" v1 backup-init
+
+v1-restore: ## Restore the latest pgBackRest backup into the v1-single-node profile
+	@"$(BASH)" "$(DEV_TOOL)" v1 restore
+
+v1-pitr: ## Restore to a timestamp (TARGET=<ISO8601>; SCRATCH_VOLUME=<name> restores beside the live cluster; PITR_REPORT=<path>)
+	@IBEX_PITR_SCRATCH_VOLUME="$(SCRATCH_VOLUME)" IBEX_PITR_REPORT="$(PITR_REPORT)" "$(BASH)" "$(DEV_TOOL)" v1 pitr "$(TARGET)"
+
 observability-up: ## Start local LGTM observability stack (Prometheus/Grafana/Tempo/Loki)
 	@"$(BASH)" infra/scripts/observability-up.sh
 
@@ -159,6 +331,9 @@ observability-traffic: ## Hit local /health+/metrics so Prometheus has ibex_* se
 
 observability-live-verify: ## Start services, generate traffic, assert Grafana/Prometheus series
 	@"$(BASH)" infra/scripts/observability-live-verify.sh
+
+alert-delivery-test: ## Prove alerts reach a real webhook receiver (Prometheus + Alertmanager + local sink)
+	@"$(BASH)" infra/scripts/alert-delivery-test.sh
 
 db-migrate: ## Apply all pending Postgres migrations
 	@"$(BASH)" "$(DEV_TOOL)" db-migrate
@@ -216,7 +391,7 @@ worker-dev: ## Run Celery worker locally (all queues; needs Redis)
 		-n ibex-worker@%h \
 		-Q extraction,embedding,maintenance,mcp_audit --loglevel=info
 
-worker-beat-dev: ## Run Celery beat locally (maintenance noop sweep; needs Redis)
+worker-beat-dev: ## Run Celery beat locally (scheduled maintenance and billing sweeps; needs Redis)
 	@mkdir -p services/worker/.local/celerybeat
 	@cd services/worker && .venv/bin/celery -A app.celery_app:celery_app beat \
 		--loglevel=info --schedule=.local/celerybeat/celerybeat-schedule

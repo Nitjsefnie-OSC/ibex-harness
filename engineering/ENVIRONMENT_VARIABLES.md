@@ -43,14 +43,21 @@ Secrets must never be:
 - logged
 - embedded in client bundles (dashboard)
 
-### 2.3 Precedence (recommended)
+### 2.3 Loading and precedence
 
-Each service should load config in this order:
+Host-run Go and Python services read the process environment; they do not automatically load a `.env` file from a
+service directory. Nuxt is the one exception: `services/console` loads its own `.env` during `nuxt dev` and
+`nuxt build`, so an existing file there can set `NUXT_PUBLIC_IBEX_ENV`; the built Console server reads the process
+environment. For every other service, export values in the shell or inject them through the process manager. The root
+Make targets are a separate Compose convenience: they pass `infra/compose/<kind>/.env.example` explicitly with
+`docker compose --env-file`. Compose also reads a project `.env` for interpolation by default, so pass `--env-file`
+explicitly when you need to know which file supplied a value.
 
-1. CLI flags (if supported)
-2. Environment variables
-3. `.env` file (dev only)
-4. Defaults (safe defaults only)
+Where a service supports CLI flags, the effective order is:
+
+1. CLI flags
+2. Process environment
+3. Documented defaults (safe defaults only)
 
 ### 2.4 “Required” means required
 
@@ -65,9 +72,11 @@ If a variable is marked **Required** for a service, the service must:
 
 ### 3.1 Local development
 
-- Use Docker Compose to run infra dependencies
-- Use `.env` files per service (untracked)
-- Use “mock mode” for LLM providers if you do not want to set keys
+- Use Docker Compose to run infra dependencies; Make targets select the tracked `.env.example` with an explicit `--env-file`.
+- Run host services with exported process environment variables; copying a per-service `.env.example` does not load it.
+  The Console is the exception: `nuxt dev` in `services/console` loads that directory's `.env`.
+- Use “mock mode” for Chat Completions if you do not want to set live provider keys. Mock mode does not satisfy the
+  Responses route, which requires a registered Responses-capable provider and a verified capability manifest.
 
 ### 3.2 Staging
 
@@ -89,7 +98,7 @@ These apply across services, or are read by most services.
 
 | Variable | Required | Default | Description | Security Notes |
 |----------|----------|---------|-------------|----------------|
-| `IBEX_ENV` | Yes | Service-specific; Proxy has no loader default | `development` \| `staging` \| `production` | Proxy must explicitly set this value; an unset/empty value is rejected so a deployment cannot silently become development |
+| `IBEX_ENV` | Yes | Service-specific; Proxy and Auth have no loader default | `development` \| `staging` \| `production` | Proxy and Auth must explicitly set this value; an unset/empty value is rejected so a deployment cannot silently become development and serve plaintext gRPC |
 | `IBEX_SERVICE_NAME` | Yes | (none) | Name of service (e.g., `proxy`, `auth`, `memory`) | Used for logs/metrics; not secret |
 | `IBEX_LOG_LEVEL` | No | `INFO` | `DEBUG` \| `INFO` \| `WARN` \| `ERROR` | `DEBUG` may expose sensitive details; never enable in prod broadly |
 | `IBEX_LOG_FORMAT` | No | `json` | `json` only in production | Human-readable may be okay locally |
@@ -118,11 +127,13 @@ These apply across services, or are read by most services.
 
 ## 5) Database (PostgreSQL) Variables
 
-Used by: **auth, api, memory, context, worker, dashboard (server-only)** — and any future Python/Go service that opens Postgres. Shipped today: **auth**, **proxy** (session/directive only).
+Go Auth and Proxy use `POSTGRES_DSN` for their PostgreSQL connections. The Python Management API uses
+`IBEX_API_DATABASE_URL` with the `postgresql+asyncpg://` scheme; it is documented in the Management API table in §10.
+The Worker has separate aliases documented in §13. Do not use the Python API variable or driver scheme for Go services.
 
 | Variable | Required | Default | Description | Security Notes |
 |----------|----------|---------|-------------|----------------|
-| `POSTGRES_DSN` | Yes | (none) | Full DSN, e.g. `postgresql+asyncpg://user:pass@host:5432/db` | Secret (contains password) |
+| `POSTGRES_DSN` | Auth: Yes; Proxy: conditional | (none) | Go PostgreSQL DSN, e.g. `postgres://user:pass@host:5432/db?sslmode=disable` | Secret (contains password) |
 | `POSTGRES_MIGRATE_DSN` | No | (derived) | Go migrate runner DSN (`postgres://...` for lib/pq). If unset, `POSTGRES_DSN` is normalized (driver suffix stripped, `sslmode=disable` added when missing). | Secret |
 | `POSTGRES_TEST_DSN` | No | `postgres://ibex:ibex@localhost:5433/ibex_test?sslmode=disable` | Integration tests (compose test stack on port 5433) | Secret |
 | `IBEX_USE_TESTCONTAINERS` | No | unset | Set to `1` to start Postgres/Redis via testcontainers instead of compose | Non-secret |
@@ -131,6 +142,10 @@ Used by: **auth, api, memory, context, worker, dashboard (server-only)** — and
 | `POSTGRES_DB` | Optional* | `ibex` | Database name | |
 | `POSTGRES_USER` | Optional* | `ibex` | Username | Secret-ish |
 | `POSTGRES_PASSWORD` | Optional* | (none) | Password | Secret |
+| `IBEX_RUNTIME_DB_PASSWORD` | v1-single-node profile: Yes | (none) | Password for the `ibex_runtime` capability login; the one-shot `migrate provision` writes its SCRAM verifier | **Secret.** Generated by `make v1-secrets`; must differ from `POSTGRES_PASSWORD` and from the other capability passwords |
+| `IBEX_AUTH_DB_PASSWORD` | v1-single-node profile: Yes | (none) | Password for the `ibex_auth` capability login; the one-shot `migrate provision` writes its SCRAM verifier | **Secret.** Same generator and distinctness rule as above |
+| `IBEX_WORKER_DB_PASSWORD` | v1-single-node profile: Yes | (none) | Password for the `ibex_worker` capability login; the one-shot `migrate provision` writes its SCRAM verifier | **Secret.** Same generator and distinctness rule as above |
+| `IBEX_BOOTSTRAP_DB_PASSWORD` | v1-single-node profile: Yes | (none) | Password for the `ibex_bootstrap` capability login; the one-shot `migrate provision` writes its SCRAM verifier | **Secret.** Same generator and distinctness rule as above |
 | `POSTGRES_POOL_SIZE` | No | `10` | Pool size per instance | Tune per service |
 | `POSTGRES_MAX_OVERFLOW` | No | `10` | Pool overflow | Prevent stampedes |
 | `POSTGRES_POOL_TIMEOUT_SECONDS` | No | `10` | Acquire timeout | Avoid hung requests |
@@ -138,6 +153,33 @@ Used by: **auth, api, memory, context, worker, dashboard (server-only)** — and
 | `POSTGRES_APPLICATION_NAME` | No | `ibex-{service}` | Name shown in pg_stat_activity | Useful for ops |
 
 \*If DSN is present, host/port/db/user/password should be ignored.
+
+### Capability-login passwords (v1-single-node profile)
+
+The profile's migrations create four capability logins — `ibex_runtime`, `ibex_auth`, `ibex_worker` and
+`ibex_bootstrap` — inert, with no password and `CONNECTION LIMIT 0`. The four `IBEX_*_DB_PASSWORD` variables above give
+each one a pre-computed SCRAM-SHA-256 verifier in a single transaction; `migrate provision` is their only writer, and
+`make v1-secrets` (`infra/scripts/gen-v1-secrets.sh`) is their only generator. The plaintext lives only in
+`infra/compose/v1-single-node/.env` (mode `0600`) and is read only by the one-shot `provision` service. Provision refuses
+to commit when a value is missing, is not printable ASCII without spaces, is not pairwise distinct, or equals
+`POSTGRES_PASSWORD`, because credential reuse would silently collapse two roles into one. No other process derives or
+defaults them, so an empty entry fails the profile instead of starting with an unset password.
+
+They are documented here because the profile reads them, and because every application service now authenticates with one. The profile's six application DSNs name the capability logins directly — bootstrap `ibex_bootstrap`
+(`infra/compose/v1-single-node/compose.yml`:268), auth `ibex_auth` (`:306`), proxy and api and memory `ibex_runtime`
+(`:349`, `:405`, `:452`), worker `ibex_worker` (`:548`) — while `migrate` (`:209`) and `provision` (`:239`) stay on the
+owner login, because provision alters each capability role's password and migrations create cluster-global roles. Each
+long-running service asserts the login at startup and refuses to run on the owner or a superuser: proxy
+(`services/proxy/internal/bootstrap/postgres.go`:280-306), auth (`services/auth/cmd/auth/login.go`:57-84), api
+(`services/api/app/db.py`:46-80), memory (`services/memory/app/capability_login.py`:41-72), worker
+(`services/worker/app/db.py`:112-148). A login that cannot
+authenticate fails the start rather than degrading; a grant a service lacks surfaces on the first read as an error,
+never as a silent read on the owner. `make repo-guards` runs
+`infra/scripts/check-tenant-pin.py`, which fails a tracked Go function that reads an `ibex_core` tenant table or writes
+`app.current_org_id` without also pinning a tenant role (both `SET LOCAL ROLE ibex_app` and the
+`set_config('app.current_org_id', ...)` GUC in the same function, or a pin wrapper: `pgtenant.PinOrg`, `setOrgRLS`, or
+`setOrgScope`), and a tracked Python file that writes `app.current_org_id` without a role pin. The check is same-file and
+syntactic, and it is neither order- nor path-sensitive, so a pass is not proof of isolation.
 
 ### RLS Context Settings (service internal behavior)
 
@@ -177,7 +219,7 @@ Used by: **proxy (trace writes), api (analytics), worker (billing/analytics), da
 
 | Variable | Required | Default | Description | Security Notes |
 |----------|----------|---------|-------------|----------------|
-| `CLICKHOUSE_DSN` | Yes (apps) | (none) | HTTP-oriented app DSN, e.g. `clickhouse://user:pass@host:8123/db` | Secret if password present |
+| `CLICKHOUSE_DSN` | Conditional | (none) | HTTP app DSN, e.g. `http://user:pass@host:8123/db`; optional for Chat Completions trace writes, required for the Responses usage writer | Secret if password present |
 | `CLICKHOUSE_MIGRATE_DSN` | No | native `localhost:9002` | golang-migrate native TCP DSN; HTTP `8123` is remapped to `9002` when used as fallback | Prefer explicit migrate DSN |
 | `CLICKHOUSE_DATABASE` | No | `ibex` | DB name | |
 | `CLICKHOUSE_HTTP_PORT` | No | `8123` | HTTP API port | |
@@ -197,7 +239,7 @@ Used by: **api, worker, dashboard (exports), session replay subsystems**
 
 | Variable | Required | Default | Description | Security Notes |
 |----------|----------|---------|-------------|----------------|
-| `S3_ENDPOINT` | Yes | (none) | e.g. `http://localhost:9000` for MinIO | Use HTTPS in prod |
+| `S3_ENDPOINT` | Yes | (none) | e.g. `http://localhost:9100` for dev MinIO | Use HTTPS in prod |
 | `S3_REGION` | No | `us-east-1` | Region (AWS compatibility) | |
 | `S3_ACCESS_KEY` | Yes | (none) | Access key | Secret |
 | `S3_SECRET_KEY` | Yes | (none) | Secret key | Secret |
@@ -218,7 +260,8 @@ Used by: **proxy** (`services/proxy`)
 | `IBEX_ENV` | Yes | (none; required explicitly) | Proxy runtime profile: `development`, `staging`, or `production` | Missing/empty is rejected; do not rely on an implicit development profile in deployment |
 | `REDIS_URL` | Required outside development | (empty in development) | Proxy Redis for shared rate limiting, token-revocation SUBSCRIBE (`ibex:token:revocations`), model-policy invalidation SUBSCRIBE (`model_policy_updates:*`), and `/ready`. Development may use a Noop limiter when unset and start serving local requests, but Redis remains a critical readiness check, so `/ready` intentionally stays degraded until Redis is available. Outside development the Proxy rejects unset Redis. When configured Redis is unavailable, rate-limited work fails closed with 503. Auth-cache wrapping is skipped when Redis is absent/unhealthy so token revocations use direct gRPC validation; model-policy cache may rely on its bounded TTL when invalidations cannot be delivered. | Secret if password present |
 | `IBEX_PORT` | No | `8080` | HTTP listen port | |
-| `IBEX_AUTH_GRPC_ADDR` | No | `127.0.0.1:9091` | Auth gRPC target for ValidateToken | Internal; mTLS in prod |
+| `IBEX_AUTH_GRPC_ADDR` | No | `127.0.0.1:9091` | Auth gRPC target for ValidateToken | Internal; TLS 1.2+ outside development (ADR-0097 §4) |
+| `IBEX_AUTH_GRPC_CA_FILE` | Outside development | (empty) | PEM CA bundle used to verify the AuthService gRPC certificate | Required outside development: the proxy dials TLS 1.2+ with only that CA and fails startup if it is missing. Development may omit it for the plaintext local AuthService |
 | `IBEX_SHUTDOWN_TIMEOUT` | No | `30s` | Graceful shutdown drain | |
 | `IBEX_RATE_LIMIT_DEFAULT_RPM` | No | `60` | Default org RPM (also default agent RPM when no per-agent DB override) | |
 | `IBEX_RATE_LIMIT_GLOBAL_RPM` | No | `100000` | Shared RPM ceiling across all proxy instances using the same Redis namespace/deployment | |
@@ -227,7 +270,9 @@ Used by: **proxy** (`services/proxy`)
 | `IBEX_TRACE_ID_HEADER` | No | `X-Trace-ID` | Trace ID response header | |
 | `IBEX_AUTH_VALIDATE_TIMEOUT` | No | `50ms` (code); `2s` in `services/proxy/.env.example` for local dev | Per-request auth validate budget (`ValidateToken` / `ValidateAgent`); also bounds `IssuePolicySnapshot` (GAP-002) | Code default per [ADR-0011](../engineering/adr/0011-proxy-auth-client.md); use `2s` locally when Argon2 verify exceeds 50ms — see [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §3.3 |
 | `IBEX_PROXY_POLICY_PUBLIC_KEYS` | Staging/production yes (when protected routes mounted, GAP-002); optional in development | (empty; stage disabled) | JSON object mapping policy-signing key ids to PEM RSA public keys from AuthService (`IBEX_AUTH_POLICY_SIGNING_KEY_PEM`); verified before mutating chat/responses/session-terminate and auth-probe requests | Public keys only; staging/production construction fails closed without fetcher+verifier. See [Errors](/docs/api-reference/errors) `SNAPSHOT_*` |
+| `IBEX_PROXY_POLICY_PUBLIC_KEYS_FILE` | No | (empty) | Path to the JSON policy key set, used when `IBEX_PROXY_POLICY_PUBLIC_KEYS` is empty | Inline JSON wins; a set-but-unreadable or invalid file fails startup. Exists because Compose `.env` cannot carry multi-line PEM JSON |
 | `IBEX_PROXY_POLICY_MIN_EPOCH` | No | `0` (accept any) | Minimum accepted signing-key epoch; snapshots below fail closed with `SNAPSHOT_EXPIRED` | Raise during key rotation; pair with the auth `IBEX_AUTH_POLICY_EPOCH` |
+| `IBEX_PROXY_DEPRECATIONS_FILE` | No | (empty selects `engineering/architecture-v2/contracts/deprecations.json`, resolved upward from the working directory) | Committed deprecation record the proxy reads at startup. Only `surface: "proxy"` entries participate: each names one exact request `path` — a template, a trailing slash, a query, or whitespace is a startup error — and that path is the selector for which requests receive the headers. `buildDeprecationNotices` keeps an entry only when it is `announced` and has `headers_implemented: true`; the emitting middleware then sets `Deprecation` and `Sunset` only while the sunset date has not passed | A missing file means "no deprecated routes" and announces nothing. An unreadable file, invalid JSON, a foreign schema, or an entry the emitter cannot honour faithfully is a **startup error**, not a silent skip. Read-only path; never request input |
 | `IBEX_BUDGET_RESERVATION_LEASE` | No | `15m` | Lease TTL for hard-cap budget admission holds (`budget-reservation.v1`, GAP-006); an expired lease is reclaimable by the worker sweep after its grace window | Validated `1m`–`24h`; must cover the longest stream/retry window before a hold is reclaimed |
 | `IBEX_AUTH_CACHE_ENABLED` | No | `true` | Request bloom + LRU wrap for ValidateToken ([ADR-0028](adr/0028-auth-cache-design.md)). Wrap is **skipped** (WARN) when `REDIS_URL` is empty or Redis Ping fails — revoke must not rely on LRU TTL alone without the pub/sub channel ([ADR-0029](adr/0029-token-revocation-propagation.md)). | Set `false` to force every request through gRPC |
 | `IBEX_AUTH_CACHE_LRU_CAPACITY` | No | `5000` | Max claims entries per proxy process | |
@@ -245,11 +290,12 @@ Used by: **proxy** (`services/proxy`)
 | `IBEX_SESSION_SWEEP_INTERVAL` | No | `1m` | How often the idle sweeper runs; must be ≤ idle timeout | Multi-replica safe via advisory lock |
 | `IBEX_EXTRACTION_TURNS_TTL` | No (**3.5.D.4**) | same as idle timeout | Redis TTL for `{org_id}:session:{agent}:{external_id}:extraction_turns` on shared `REDIS_URL` (proxy has no separate extraction Redis) | Fail-open on chat path; ADR-0072 |
 | `IBEX_WORKER_ENQUEUE_BASE_URL` | No (**3.5.D.4**) | (empty) | Worker enqueue HTTP origin (e.g. `http://worker:8007`) | Empty disables proxy enqueue client |
-| `IBEX_WORKER_ENQUEUE_API_TOKEN` | Conditional (**3.5.D.4**) | (empty) | Shared Bearer with worker `IBEX_WORKER_ENQUEUE_API_TOKEN` | Required with base URL; no non-empty default; empty token disables enqueue. Secret; never logged |
+| `IBEX_WORKER_ENQUEUE_API_TOKEN` | Conditional (**3.5.D.4**) | (empty) | Shared bearer for proxy→worker `POST /internal/extraction/enqueue` transport authentication only; the signed claim in `x-ibex-claim` names the tenant authority | Required with base URL; no non-empty default; empty token disables enqueue. Secret; never logged |
+| `IBEX_WORKER_ENQUEUE_CLAIM_KEY` | Conditional (**3.5.D.4**) | (empty) | Shared HMAC-SHA256 key the proxy signs the `x-ibex-claim` tenant claim with; distinct from the bearer `IBEX_WORKER_ENQUEUE_API_TOKEN` | Required when `IBEX_WORKER_ENQUEUE_BASE_URL` and `IBEX_WORKER_ENQUEUE_API_TOKEN` are set; missing/blank/equal-to-bearer fails config validation at startup when enqueue is configured, and the client never signs or sends without a distinct claim key. One active key; rotation has no grace period. Secret; never logged |
 | `IBEX_IDEMPOTENCY_TTL` | No | `24h` | Redis TTL for completed `idempotency:{org_id}:{key}` chat Idempotency-Key records ([ADR-0035](adr/0035-chat-idempotency-key.md)). Pending claims use a separate ~9m package default. | Requires `REDIS_URL`; empty Redis → Noop (no dedupe) |
 | `IBEX_IDEMPOTENCY_REDIS_TIMEOUT` | No | `50ms` | Per claim/commit Redis budget; timeout fail-opens without dedupe | Aligns with auth validate budget class |
 | `IBEX_ERROR_DOCS_BASE` | No | (empty) | Base URL for `docs_url` in error envelope | Omit in dev when unset |
-| `IBEX_LLM_MODE` | No | `mock` | `mock` \| `live` — `mock` registers an in-process stub; `live` registers OpenAI, Anthropic, and/or self-hosted when configured ([ADR-0026](adr/0026-openai-client-design.md), [ADR-0040](adr/0040-anthropic-provider-adapter.md), [ADR-0042](adr/0042-self-hosted-openai-compatible-adapter.md)). **Rejected when `IBEX_ENV=production`** | Default `mock` for CI/dev without API key; production must use `live` |
+| `IBEX_LLM_MODE` | No | `mock` | `mock` \| `live` — `mock` registers an in-process Chat Completions stub; `live` registers OpenAI, Anthropic, and/or self-hosted when configured ([ADR-0026](adr/0026-openai-client-design.md), [ADR-0040](adr/0040-anthropic-provider-adapter.md), [ADR-0042](adr/0042-self-hosted-openai-compatible-adapter.md)). Only `mock` is rejected when `IBEX_ENV=production`; `live` is accepted in every profile and needs at least one configured provider | Default `mock` for CI/dev Chat Completions without API key; `/v1/responses` additionally requires a Responses-capable provider, verified manifest, credentials, and usage writer |
 | `OPENAI_API_KEY` | Live (≥1 of OpenAI/Anthropic/self-hosted) | (none) | OpenAI API key (or OpenAI-compatible provider key) | Secret; never logged |
 | `OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | OpenAI API base URL | Use `https://openrouter.ai/api/v1` for OpenRouter; do **not** point this at self-hosted vLLM ([ADR-0042](adr/0042-self-hosted-openai-compatible-adapter.md)) |
 | `IBEX_LLM_EXTRA_MODELS` | No | (none) | Comma-separated extra live-mode model IDs beyond the default OpenAI allowlist | e.g. `openai/gpt-oss-20b:free` for OpenRouter; each ID needs an `IBEX_MODEL_CAPABILITY_OVERLAYS` entry |
@@ -276,8 +322,10 @@ Used by: **proxy** (`services/proxy`)
 | `IBEX_PROVIDER_CIRCUIT_BREAKER_MIN_SAMPLES` | No | `10` | Minimum samples before rolling trip | |
 | `IBEX_PROVIDER_CIRCUIT_BREAKER_FAILURE_RATE` | No | `0.5` | Rolling failure-rate threshold | Float in (0, 1] |
 | `IBEX_PROVIDER_FALLBACK_MAX_DEPTH` | No (**4.C.4**) | `1` | Max hops from org `fallback_chain` after primary Complete failure | Values `<1` clamp to `1`; empty chain = opt-out |
-| `IBEX_CONTEXT_ENABLED` | No (**3.5.D.2**) | `false` | Master switch for context-assembly injection on chat completions; `false` = Phase 2 directive-only (no Assemble gRPC). Independent of empty `IBEX_CONTEXT_GRPC_TARGET` (nil client) | Additive; fail-open |
-| `IBEX_CONTEXT_GRPC_TARGET` | No (**3.5.D.1**) | `127.0.0.1:9092` | Proxy dial target for ContextAssemblyService (distinct from server bind `IBEX_CONTEXT_GRPC_ADDR`) | Empty skips dial (nil client); host:port when set |
+| `IBEX_CONTEXT_ENABLED` | No (**3.5.D.2**) | `false` | Master switch for context-assembly injection on chat completions; `false` = Phase 2 directive-only (no Assemble gRPC). Independent of empty `IBEX_CONTEXT_GRPC_TARGET` (nil client) | Additive; fail-open. With a non-empty target, validate rejects `IBEX_CONTEXT_ENABLED=true` outside `IBEX_ENV=development` unless `IBEX_CONTEXT_COLOCATED=true` ([ADR-0097](adr/0097-v1-supported-profile.md) §4) |
+| `IBEX_CONTEXT_COLOCATED` | No (**ADR-0097 §4**) | `false` | Declares that the context process shares the proxy's network namespace and binds a loopback IP literal, permitting the plaintext context hop outside development | Fail-closed opt-in. It never relaxes the loopback-target rule: a non-loopback target is still rejected before the opt-in is considered |
+| `IBEX_CONTEXT_GRPC_SERVICE_TOKEN` | Conditional (**ADR-0096**) | (empty) | Shared caller token sent as exactly one `x-ibex-context-service-token` gRPC metadata entry on every context RPC; required when `IBEX_CONTEXT_ENABLED=true` and `IBEX_CONTEXT_GRPC_TARGET` is set | Secret; never logged. Must be distinct from both auth-service credentials (`IBEX_AUTH_LIFECYCLE_TOKEN` and `IBEX_AUTH_ISSUE_TOKEN`, which travel as `x-ibex-service-token`). Proxy startup also fails when the context server rejects this token, and the target must be a loopback IP literal |
+| `IBEX_CONTEXT_GRPC_TARGET` | No (**3.5.D.1**) | `127.0.0.1:9092` | Proxy dial target for ContextAssemblyService (distinct from server bind `IBEX_CONTEXT_GRPC_ADDR`) | Empty skips dial (nil client); host:port when set. When context is enabled the host must be a loopback IP literal (`127.0.0.1` or `::1`); hostnames are rejected because the dial re-resolves them and the token is cleartext |
 | `IBEX_CONTEXT_ASSEMBLE_TIMEOUT` | No (**3.5.D.1**) | `45ms` | Per-call AssembleContext budget on the proxy client | Independent of server `IBEX_CONTEXT_TIMEOUT` / `IBEX_CONTEXT_DEADLINE_MS` |
 | `IBEX_CONTEXT_TIMEOUT` | No (**3.5.C.2**) | `45ms` | Outer parallel-retrieval deadline for context library (`ContextSettings.timeout_ms`); accepts `45` or `45ms` | Fail-open on timeout — return partial sources |
 | `IBEX_CONTEXT_PACKER_DP_CELL_CEILING` | No (**3.5.C.4**) | `437570` (`70×6251`) | If `n × (buckets+1)` exceeds this, `ContextPacker` falls back to greedy ([ADR-0069](../engineering/adr/0069-context-packer-dp-knapsack.md)) | Safety valve for pathological DP table sizes |
@@ -289,6 +337,15 @@ Used by: **proxy** (`services/proxy`)
 | `IBEX_TOKENIZER_ASSET_DIR` | No | (bundled) | Optional BPE override dir (`o200k_base.tiktoken`, etc.) | Air-gapped friendly; defaults to embedded assets |
 | `IBEX_TOKENIZER_SERVICE_URL` | Planned **2.5+** | (none) | Python tokenizer-service base URL | Deferred until service mode lands |
 | `IBEX_DEFAULT_PROVIDER` | Planned **4** | `openai` | Org-level default when multi-provider routing is live | Phase 2/2.5 use registry registration |
+
+**Context caller authentication (ADR-0096).** The context hop is authenticated with a shared service token, and its preconditions are enforced at proxy startup:
+
+- `IBEX_CONTEXT_GRPC_SERVICE_TOKEN` is required when `IBEX_CONTEXT_ENABLED=true` and `IBEX_CONTEXT_GRPC_TARGET` is set. The value is secret, is never logged, and must be at least 32 characters of `[A-Za-z0-9_-]`. **Operator obligation:** use a distinct value from `IBEX_AUTH_LIFECYCLE_TOKEN` and `IBEX_AUTH_ISSUE_TOKEN` (and from `IBEX_CONTEXT_MEMORY_API_TOKEN`, which the context server does enforce at startup). The proxy does not hold either auth-service credential, so it cannot compare against them; reusing one value would let a holder of either credential stand in for the other.
+- `IBEX_CONTEXT_GRPC_TARGET` must resolve exclusively to loopback when context is enabled, because the token travels in cleartext metadata.
+- `IBEX_CONTEXT_ENABLED=true` with a non-empty target is rejected outside `IBEX_ENV=development` unless `IBEX_CONTEXT_COLOCATED=true`. The context server serves plaintext only, so any other profile must assert co-location (shared network namespace, loopback IP literal, ADR-0097 §4). The opt-in never relaxes the loopback-target rule.
+- The proxy probes the server's caller authentication at startup and fails closed when the token is rejected. A rejected or unreachable context server still fails open per request: chat proceeds with directive-only context and `X-IBEX-Context-Fallback: true`.
+
+This closes unauthenticated reachability, not per-user identity: the token is a shared secret and the asserted principal is unsigned, so a token holder can still assert any principal. Tenant isolation remains a proxy-side property.
 
 **BYOK (Bring your own key) — Phase 4:**
 
@@ -302,15 +359,34 @@ Used by: **auth** (`services/auth`)
 
 | Variable | Required | Default | Description | Security Notes |
 |----------|----------|---------|-------------|----------------|
-| `POSTGRES_DSN` | Yes | (none) | Postgres DSN (`postgres://...`) | Secret |
+| `POSTGRES_DSN` | Yes | (none) | Postgres DSN (`postgres://ibex_auth:…` in the v1 profile) | Secret. The service refuses to start unless the connection login is `ibex_auth`, not the owner and not a superuser (`services/auth/cmd/auth/login.go`:57-84) |
+| `IBEX_AUTH_LIFECYCLE_TOKEN` | Outside development, when TOTP or a JWT signing key is configured | (empty) | API-to-AuthService credential for `ValidateOperatorSession`, `RevokeOperatorSession` and `ConsumeStepUp` only. It cannot mint a session | **Secret.** Must differ from `IBEX_AUTH_ISSUE_TOKEN`; the auth service rejects a pair that is equal or missing (`services/auth/internal/config/config.go`:93-104,212-217). API alias: `IBEX_API_AUTH_LIFECYCLE_TOKEN` |
+| `IBEX_AUTH_ISSUE_TOKEN` | Outside development, when TOTP or a JWT signing key is configured | (empty) | API-to-AuthService credential for `IssueOperatorSession` only. It cannot validate, revoke, or consume a step-up proof | **Secret.** Must differ from `IBEX_AUTH_LIFECYCLE_TOKEN`. API alias: `IBEX_API_AUTH_ISSUE_TOKEN` |
 | `REDIS_URL` | No | (empty) | Redis for token-revocation PUBLISH (`ibex:token:revocations`) **and** ValidateToken peer rate limiting (`ratelimit:auth:validate:*`). Empty → Noop publisher + Noop ValidateToken rate limit (private-network assumption). Proxies with empty Redis skip auth-cache wrap (immediate revoke via gRPC); do not rely on LRU TTL alone. Must match proxy Redis when auth cache is active. | Secret if password present |
 | `IBEX_AUTH_VALIDATE_RPM` | No | `6000` | Per-**proxy-host** calendar-minute cap on gRPC `ValidateToken` when `REDIS_URL` is set (key = peer IP/host after stripping port). All ValidateToken calls from that host — valid and invalid — share one counter. Size to peak legitimate proxy RPS×60, not only abuse thresholds (~100 RPS at default 6000). Exceed → `RESOURCE_EXHAUSTED`. Redis check errors fail-open with WARN. | Defense-in-depth; ValidateToken remains an internal RPC |
 | `IBEX_PORT` | No | `8081` | HTTP port for `/health`, `/ready`, `/metrics` | |
-| `IBEX_GRPC_PORT` | No | `9091` | gRPC listen port for `AuthService` | Internal only; use mTLS in production |
+| `IBEX_GRPC_PORT` | No | `9091` | gRPC listen port for `AuthService` | Internal only; TLS 1.2+ outside development (ADR-0097 §4) |
+| `IBEX_AUTH_GRPC_TLS_CERT_FILE` | Conditional | (empty) | PEM server certificate for the AuthService gRPC listener | Required with the key outside development; startup fails without a valid pair. Not secret |
+| `IBEX_AUTH_GRPC_TLS_KEY_FILE` | Conditional | (empty) | PEM private key for the AuthService gRPC listener | **Secret.** Required with the certificate outside development; never log or ship to another service |
 | `IBEX_SHUTDOWN_TIMEOUT` | No | `30s` | Graceful shutdown drain | |
-| `IBEX_ENV` | No | `development` | `development` \| `staging` \| `production` | |
+| `IBEX_ENV` | Yes | (none; required explicitly) | `development` \| `staging` \| `production` | Missing/empty is rejected. Outside `development` the gRPC listener requires the TLS pair; clients must set `IBEX_AUTH_GRPC_CA_FILE` to trust the per-install CA |
 | `IBEX_SERVICE_NAME` | No | `auth` | Service name for logs/telemetry | |
 | `IBEX_LOG_LEVEL` | No | `INFO` | `DEBUG` \| `INFO` \| `WARN` \| `ERROR` | |
+| `IBEX_BOOTSTRAP_PAT_FILE` | Yes (bootstrap command) | (none) | File path for the one-time admin PAT, created atomically with mode `0600` before the transaction commits. The profile sets `/run/ibex/bootstrap.pat` on a host bind mount; retrieve it with `make v1-bootstrap-pat` | Secret-bearing file; the bootstrap process never logs or prints it. Required so the command cannot fall back to stdout. `make v1-bootstrap-pat` prints it to the operator's terminal: do not capture that output in CI or a job log |
+| `IBEX_BOOTSTRAP_ORG_NAME` / `_ORG_SLUG` / `_USER_EMAIL` / `_USER_NAME` / `_AGENT_NAME` / `_AGENT_SLUG` / `_PAT_NAME` | No | `IBEX Harness` / `ibex` / `owner@ibex.local` / `Owner` / `Default Agent` / `default` / `Bootstrap PAT` | First-run identity inputs for the one-shot `bootstrap` command | Non-secret; slug and email shapes are validated before SQL |
+
+### Session RPC contract (API → AuthService)
+
+The two credentials above are not interchangeable, and one gRPC metadata key carries the tenant the call is for.
+
+| Element | Value | Enforced at |
+|---|---|---|
+| Lifecycle bearer | `IBEX_AUTH_LIFECYCLE_TOKEN`, `x-ibex-service-token` metadata | `services/auth/internal/grpc/authz.go`:39-61,117-124 |
+| Issue bearer | `IBEX_AUTH_ISSUE_TOKEN`, same metadata key | `services/auth/internal/grpc/authz.go`:39-61,125-127 |
+| Org assertion | `x-ibex-expected-org` — exactly one non-empty value | `services/auth/internal/grpc/authz.go`:145-159 |
+| Org comparison | asserted value must equal the session's org; mismatch is `PermissionDenied` | `services/auth/internal/grpc/authz.go`:168-180 |
+
+A call to `ValidateOperatorSession`, `RevokeOperatorSession` or `ConsumeStepUp` with the lifecycle bearer but **no** `x-ibex-expected-org` is refused (`PermissionDenied`, "missing expected org assertion"); an issue bearer cannot call them at all. What this does not buy: the API holds both values, so a compromised API can assert any org. The assertion is a correctness fence against org-blind calls, not a boundary against a compromised caller. Per-org credentials or mTLS caller identity remain open (S04 residual).
 
 ### gRPC (internal ValidateToken)
 
@@ -334,6 +410,7 @@ Used by: **auth** (`services/auth`)
 | `IBEX_CREDENTIALS_MASTER_KEY` | Conditional | (empty) | Base64-encoded 32-byte AES-256 KEK for sealing org provider API keys | **Secret.** Required when `IBEX_ENV=production`. Auth-only; never ship to API/proxy |
 | `IBEX_CREDENTIALS_MASTER_KEY_ID` | No | `v1` | Logical KEK version stored with each sealed blob | Rotation metadata only |
 | `IBEX_AUTH_POLICY_SIGNING_KEY_PEM` | Conditional | (empty; issuance fails closed with `FailedPrecondition`) | PEM RSA private key (PKCS#1 or PKCS#8, ≥2048 bits) minting `policy-snapshot.v1` envelopes for `IssuePolicySnapshot` (GAP-002). Required outside development; matching public key ships to the proxy as `IBEX_PROXY_POLICY_PUBLIC_KEYS` | **Secret.** Auth-only; never log or ship to proxy/console |
+| `IBEX_AUTH_POLICY_SIGNING_KEY_FILE` | Conditional | (empty) | Path to the policy-signing PEM, used when `IBEX_AUTH_POLICY_SIGNING_KEY_PEM` is empty | **Secret.** Inline PEM wins; a set-but-unreadable file fails startup. File mode 0600 |
 | `IBEX_AUTH_POLICY_SIGNING_KEY_ID` | No | `v1` | Policy-signing key id stamped into the envelope `key_id` for rotation | Public metadata |
 | `IBEX_AUTH_POLICY_EPOCH` | No | `1` | Effective policy epoch stamped into snapshots; consumers reject below `IBEX_PROXY_POLICY_MIN_EPOCH` | Raise on authority/policy-generation change |
 
@@ -343,26 +420,80 @@ Auth stores ciphertext only. Management API validate-before-store then calls `Cr
 
 | Variable | Required | Default | Description | Security Notes |
 |----------|----------|---------|-------------|----------------|
-| `IBEX_API_DATABASE_URL` | for ready | (none) | Async Postgres DSN (`postgresql+asyncpg://...`) | Secret |
+| `IBEX_API_DATABASE_URL` | for ready | (none) | Python Management API async Postgres DSN (`postgresql+asyncpg://...`) | Secret; do not substitute Go `POSTGRES_DSN` here |
 | `IBEX_AUTH_GRPC_ADDR` / `IBEX_API_AUTH_GRPC_ADDR` | Yes | `127.0.0.1:9091` | Auth ValidateToken gRPC target | Internal; port 9091 is Auth gRPC (8081 is Auth HTTP) |
-| `IBEX_API_REDIS_URL` | No | (empty) | Org suspend + `ratelimit_config_updates:{org_id}` + `model_policy_updates:{org_id}` publish; live RPM counter GET | Secret if password present |
+| `IBEX_API_AUTH_TIMEOUT_MS` | No | `50` | Auth call deadline (ms); the token validator used for bearer-authenticated requests floors at 200 ms because a real Argon2id verify exceeds 50 ms | Fails closed (HTTP 503) when the auth call times out |
+| `IBEX_AUTH_GRPC_CA_FILE` | Outside development | (empty) | PEM CA bundle used to verify the AuthService gRPC certificate | Required outside development; every API AuthService channel uses TLS 1.2+ with that CA. Development may omit it for the trust-gated plaintext path |
+| `IBEX_API_REDIS_URL` | Yes outside development for operator sessions and login/management rate limiting | (empty) | Org suspend + `ratelimit_config_updates:{org_id}` + `model_policy_updates:{org_id}` publish; live RPM counter GET; operator SSE fan-in; shared login/management rate-limit store. Development without it uses a per-process in-memory limiter (development only, not shared across instances). | Secret if password present; the URL is never logged or returned. Alias: `REDIS_URL`; `IBEX_API_REDIS_URL` wins when both are set. Missing or unavailable store outside development fails closed (503 `SERVICE_DEGRADED`; `/ready` returns 503) |
 | `IBEX_API_RATE_LIMIT_DEFAULT_RPM` | No | `60` | Platform default when no `rate_limit_overrides` row | Matches proxy default |
+| `IBEX_API_RATE_LIMIT_LOGIN_PER_MINUTE` | No | `30` | Per-peer login attempts per fixed calendar-minute window (60 s) on `POST /v1/operator/session/login`; range 1–1,000,000 | Peer bucket derives from the ASGI client host only and is pseudonymized with an unkeyed, truncated SHA-256 (pseudonymization, not non-reversible secrecy: host addresses are enumerable); source port and `X-Forwarded-For`/`Forwarded`/`X-Real-IP` are ignored. Key namespace `ratelimit:api:login:{peer_digest}:{window}` is a documented pre-auth global bucket with no tenant identity. Behind a shared loopback/BFF/edge transport peer all callers share one login bucket, not per-end-user IP. Over limit: 429 `RATE_LIMITED` with `Retry-After`; no body parse, validator call, or cookie issuance |
+| `IBEX_API_RATE_LIMIT_MANAGEMENT_PER_MINUTE` | No | `600` | Per-organization authenticated management requests per fixed calendar-minute window (60 s); range 1–1,000,000 | Charged once per request against the verified org UUID (`ratelimit:{org_uuid}:api_management:{window}`, org UUID second segment per the repository `ratelimit:` convention). Ordinary bearer/operator routes return 401 before the limiter and CSRF returns 403 before route logic; `/me` validates then charges; every `/refresh` requires local token verification before org admission (unverifiable/malformed/issuer/audience/signature failures return 401 without charging; key-id mismatch 503; valid over-limit 429 before AuthService rotation); `/logout` charges locally verified claims before AuthService revocation (see note below). Malformed management JSON on a route that declares a JSON body returns 400 `VALIDATION_ERROR` before auth/limiter and is not charged; `/refresh` and `/logout` declare no request body, ignore a malformed JSON body, and charge locally verified tokens per their route ordering. Over limit: 429 `RATE_LIMITED` with `Retry-After` |
+| `IBEX_API_RATE_LIMIT_REDIS_TIMEOUT_MS` | No | `250` | Per-call deadline (ms) for the Redis rate-limit Lua script; range 10–5000 | Redis errors/timeouts fail closed outside development with 503 `SERVICE_DEGRADED` (no `Retry-After`). Fixed-window Lua `INCR` + `EXPIRE` on first increment mirrors `packages/ratelimit/window.go`; key TTL is 90 s (window + 30 s) |
 | `IBEX_API_CELERY_BROKER_URL` | for org DELETE | (none) | Celery broker for org deletion enqueue | |
 | `IBEX_API_HOST` / `IBEX_API_PORT` | No | `127.0.0.1` / `8010` | Bind address | |
 | `IBEX_API_DOCS_BASE_URL` | No | `https://docs.ibexharness.com` | Error `docs_url` prefix | |
 
+Login and management rate limiting share one fixed 60-second calendar window implementation (Lua `INCR` plus
+`EXPIRE` on the first increment; 90-second key TTL, mirroring `packages/ratelimit/window.go`). Login keys are
+`ratelimit:api:login:{peer_digest}:{window}` and management keys are
+`ratelimit:{org_uuid}:api_management:{window}`; keys never contain raw peer addresses, PATs, cookies, emails, or
+headers. Tenant-bearing management keys keep the verified org UUID as the second key segment under the repository
+`ratelimit:` namespace, matching `packages/ratelimit`, `packages/mcp_runtime` (`ratelimit:{org_id}:{scope}:{minute}`),
+and `rate_limit_publish.py` (`ratelimit:{org_id}:rpm:{minute}`); no existing proxy/MCP key layout is migrated. The
+login bucket has no verified tenant before authentication and is a documented pre-auth global key (no tenant payload);
+the peer host is pseudonymized with an unkeyed, truncated SHA-256, which is pseudonymization rather than
+non-reversible secrecy because host addresses are a small predictable space. Outside development, when `IBEX_API_REDIS_URL` (or the `REDIS_URL` alias) is unset, startup logs
+`rate_limit_redis_not_configured` without the URL and login/authenticated management requests fail closed with 503
+`SERVICE_DEGRADED` (no `Retry-After`, and `/ready` returns 503). A configured-but-unreachable Redis does not emit
+that startup log; requests fail closed at request time with the same 503 and `/ready` checks the store and returns
+503. Development without `IBEX_API_REDIS_URL` uses a per-process, bucket-capped in-memory limiter for login and
+management requests (not shared across instances). Login rejection returns 429 `RATE_LIMITED` with `Retry-After`
+before request body parsing, validation, or cookie issuance; malformed login requests are still charged by the
+middleware before body parse and may receive 429 when the bucket is full. Management rejection returns 429 with
+`Retry-After` after authentication and before route side effects; on routes that declare a JSON body, FastAPI parses
+the body before request dependencies, so malformed management JSON returns the API validation error (400
+`VALIDATION_ERROR`; FastAPI's default 422 is mapped by the shared envelope) before authentication or the limiter and
+is not charged, while parseable or empty-body requests follow auth → limiter → route ordering with the session
+exceptions below. `/refresh` and `/logout` declare no request body: they ignore a malformed JSON body and follow
+their route ordering (refresh verifies and charges the org bucket before rotation; logout charges locally verified
+claims before revocation).
+Every `/refresh` must pass local refresh-token verification (signature, header, key id, issuer, audience, kind, and
+temporal claims) before the org bucket is charged and before AuthService rotation or any cookie mutation; a locally
+verified token over quota receives 429 before AuthService rejects or rotates it. Malformed, unsupported-alg,
+bad-signature, wrong-issuer/audience, expired, or wrong-kind refresh tokens fail closed with 401 `INVALID_TOKEN` before
+the limiter or AuthService without charging, so same-kid key-set drift cannot bypass admission; a detected RS256 key-id
+mismatch fails closed with 503 `SERVICE_DEGRADED` (`session verification key mismatch`) before rotation and sends no
+`Set-Cookie`; missing verification material uses the existing 503 configuration semantics. If admitted, AuthService
+remains authoritative for revocation, family/one-use state, and the actual rotation (dev uses local HMAC issuance).
+`/logout` charges locally verified claims before non-dev revocation, so over-quota can return 429 before AuthService
+revocation rejection; dev missing/invalid cookies still clear. When Redis is configured,
+`/ready` checks status plus a bounded read/write probe (`SET ibex:api:ready:{hex} 1 PX 1000`, isolated from
+rate-limit buckets). Because the login bucket uses only the ASGI client host and ignores forwarding headers (API
+launch commands pass `--no-proxy-headers` so uvicorn cannot rewrite `scope["client"]` from caller-supplied headers),
+a shared loopback/BFF/edge transport peer is one bucket covering all of its callers rather than per-end-user IPs;
+tune `IBEX_API_RATE_LIMIT_LOGIN_PER_MINUTE` accordingly. Trusted-loopback `X-Forwarded-Proto` is used only to set URL
+scheme for slash redirects and never changes peer/bucket identity or login response cookie attributes.
+
 ### JWT signing and verification
+
+The supported model has **one active Auth signing key and one active `kid`**; there is no supported previous-key grace window or keyset. Auth signs session JWTs with `JWT_PRIVATE_KEY_PEM`/`JWT_PRIVATE_KEY_FILE` and emits `kid=v1` today (Auth has no session-JWT key-id environment override), and Auth verifies only against its single active public key. The API verifies with `DASHBOARD_JWT_PUBLIC_KEYS_PEM`/`DASHBOARD_JWT_PUBLIC_KEYS_FILE` and requires the token header `kid` to equal `JWT_KEY_ID` (default `v1`); its local RS256 verifier tries each key in a concatenated PEM until a signature verifies, so operators must **replace** the PEM with the single new public key and must **not append old keys** as a grace mechanism. Outside development, API session validation delegates to Auth, so Auth's single active key is authoritative. Rotation is a coordinated Auth+API container recreation with updated configuration. The supported v1-single-node profile configures JWT keys only as mounted file secrets (`infra/compose/v1-single-node/secrets/jwt_private.pem` and `jwt_public.pem`, mounted as `/run/secrets/jwt_private.pem` and `/run/secrets/jwt_public.pem`); its `.env` does not set or interpolate `JWT_PRIVATE_KEY_PEM` or `DASHBOARD_JWT_PUBLIC_KEYS_PEM`. Replacing file contents does not change Compose configuration, so `make v1-up` alone does not recreate containers on file-content changes: stop with `make v1-down` (volumes preserved), replace both files, then run `make v1-up` to create fresh containers. The inline PEM variables apply only to other deployments whose container environment actually sets them; those deployments must update env/deployment config and recreate Auth and API through their own tooling (plain `docker compose restart` does not apply env changes), and deployments using file mounts must explicitly force-recreate after replacing files. Old tokens fail at Auth outside development, and existing sessions/refresh tokens require re-authentication. See [runbooks/RUNBOOK-credential-rotation.md](runbooks/RUNBOOK-credential-rotation.md).
 
 | Variable | Required | Default | Description | Security Notes |
 |----------|----------|---------|-------------|----------------|
-| `JWT_ISSUER` | Yes | `ibex-harness` | Issuer claim | Must be stable |
-| `JWT_AUDIENCE` | Yes | `ibex-dashboard` | Audience claim | Strict in prod |
-| `JWT_ACCESS_TOKEN_TTL_SECONDS` | No | `3600` | 1 hour access tokens | Short-lived |
-| `JWT_REFRESH_TOKEN_TTL_SECONDS` | No | `2592000` | 30 days | Rotate refresh tokens |
-| `JWT_PRIVATE_KEY_PEM` | Yes (auth only) | (none) | RS256 signing key | Secret; only auth service |
-| `JWT_PUBLIC_KEYS_PEM` | Yes (verifiers) | (none) | Keyset for verification | Public but protected |
-| `JWT_KEY_ID_CURRENT` | Yes | (none) | Current key ID | Needed for rotation |
-| `JWT_KEYSET_GRACE_SECONDS` | No | `3600` | Previous key grace window | Avoid token rejection |
+| `JWT_ISSUER` | Yes | `ibex-harness` | Issuer claim (Auth and API) | Must be stable |
+| `JWT_AUDIENCE` | Yes | `ibex-dashboard` | Audience claim (Auth and API) | Strict in prod |
+| `JWT_ACCESS_TOKEN_TTL` | No (Auth) | `15m` | Auth access-token TTL (Go duration string) | Short-lived |
+| `JWT_REFRESH_TOKEN_TTL` | No (Auth) | `168h` (7 days) | Auth refresh-token TTL (Go duration string) | Rotate refresh tokens |
+| `JWT_STEP_UP_TOKEN_TTL` | No (Auth) | `5m` | Auth step-up-token TTL (Go duration string) | Short-lived |
+| `JWT_ACCESS_TOKEN_TTL_SECONDS` | No (API) | `3600` | API access-token TTL (seconds) | Short-lived |
+| `JWT_REFRESH_TOKEN_TTL_SECONDS` | No (API) | `2592000` | API refresh-token TTL (seconds) | Rotate refresh tokens |
+| `JWT_PRIVATE_KEY_PEM` | Yes (auth only) | (none) | RS256 signing key (other deployments only; v1-single-node uses `JWT_PRIVATE_KEY_FILE`) | Secret; only auth service |
+| `JWT_PRIVATE_KEY_FILE` | Yes (auth only; file form) | (empty) | Path to the RS256 signing PEM, used when `JWT_PRIVATE_KEY_PEM` is empty; replace the file then explicitly recreate Auth (in v1-single-node stop with `make v1-down`, replace the file, run `make v1-up`; `make v1-up` alone does not recreate on file-content changes) | **Secret.** Inline PEM wins; a set-but-unreadable file fails startup |
+| `DASHBOARD_JWT_PUBLIC_KEYS_PEM` | Yes when verifying RS256 (API) | (none) | Public key PEM for verifying Auth-issued session/step-up JWTs (other deployments only; v1-single-node uses `DASHBOARD_JWT_PUBLIC_KEYS_FILE`); local verifier accepts concatenated keys for matching `kid`, but replace with the single new key and do not append old keys as grace | Server-only; no supported previous-key grace; outside development API delegates to Auth's single active key |
+| `DASHBOARD_JWT_PUBLIC_KEYS_FILE` | Yes when verifying RS256 (API; file form) | (empty) | Path to the public-key PEM, used when the inline PEM is empty; replace the file contents with the single new public key then explicitly recreate API (in v1-single-node stop with `make v1-down`, replace the file, run `make v1-up`; `make v1-up` alone does not recreate on file-content changes) | Inline PEM wins; a set-but-unreadable or empty file fails startup. Server-only; do not append old keys as grace |
+| `JWT_KEY_ID` | No (API) | `v1` | Expected `kid` in Auth-issued JWTs; alias `IBEX_API_JWT_KEY_ID` | Must match Auth's active `kid`; mismatch rejects the token; no supported previous-key grace |
+
+**Not read by any service (unsupported; do not configure):** `JWT_PUBLIC_KEYS_PEM`, `JWT_KEY_ID_CURRENT`, `JWT_KEYSET_GRACE_SECONDS`. They were documented as a multi-key grace keyset that is not implemented. The API-local verifier may load a concatenated PEM and tries each key after checking `kid == JWT_KEY_ID`, but there is no supported previous-key grace: replace the PEM with the single new public key and do not append old keys. Auth verifies only its single active public key.
 
 ### OIDC / Keycloak (Enterprise SSO)
 
@@ -425,6 +556,7 @@ migration — do not mix dims in one pgvector column.
 | `IBEX_EMBEDDING_PROFILE` | **Shipped 2.5.G4.M1** | `cpu` | `cpu` \| `gpu` \| `hosted` | Deployment choice, not per-request |
 | `IBEX_EMBEDDING_MODEL` | No | profile-dependent | Model id (e.g. `BAAI/bge-m3`, `all-MiniLM-L6-v2`, `text-embedding-3-large`) | **Shipped 2.5.G4.M1:** validated at embedder startup |
 | `IBEX_EMBEDDING_DIM` | No | profile-dependent | Vector dimensionality (e.g. `1024` for bge-m3, `384` for MiniLM) | **Shipped 2.5.G4.M1:** validated at embedder startup |
+| `IBEX_EMBEDDING_MODEL_REVISION` | No | (none) | Weights revision of the embedding model this deployment serves: commit sha, digest, or tag (max 128 chars) | **W10.3:** trimmed; empty means "this deployment does not distinguish revisions". When set it is part of the Redis cache digest `{org_id}:embed:v1:{sha256}`, so pointing the same `IBEX_EMBEDDING_MODEL` id at different weights turns old entries into misses (recomputed, never served) instead of reusing them. Unset ⇒ digest byte-identical to 2.5.G4.M4, so no cached vector is invalidated. Refused at startup above 128 chars. |
 | `IBEX_EMBEDDING_API_TOKEN` | **Required at embedder startup** | (none) | Bearer token for internal `POST /v1/embed` | **Shipped 2.5.G4.M2.** Probes `/health` and `/ready` stay unauthenticated. Never logged. |
 | `IBEX_EMBEDDING_TEI_BASE_URL` | **Required for `gpu` profile** | (none) | TEI sidecar base URL (HTTPS by default) | **Shipped 2.5.G4.M2.** Fail-closed: gpu without URL fails startup (service never becomes ready). Cleartext only with `TEI_ALLOW_INSECURE`. |
 | `IBEX_EMBEDDING_TEI_ALLOW_INSECURE` | No | `false` | Allow cleartext TEI URLs (compose/dev only) | **Shipped 2.5.G4.M2.** Forbidden together with `TEI_API_KEY`. |
@@ -462,6 +594,7 @@ Preferred starting models in the roadmap: **GPU/prod** `bge-m3` (1024-dim); **CP
 | Variable | Required | Default | Description | Notes |
 |----------|----------|---------|-------------|-------|
 | `IBEX_MEMORY_DATABASE_URL` | Conditional | (none) | Postgres DSN for memory service | Required when vector store is used (`Settings.database_url`) |
+| `IBEX_AUTH_GRPC_CA_FILE` | Outside development | (empty) | PEM CA bundle used to verify the AuthService gRPC certificate (`IBEX_AUTH_GRPC_ADDR`) | Required outside development; the memory ValidateToken channel uses TLS 1.2+ with that CA. Development may omit it for the trust-gated plaintext path |
 | `IBEX_MEMORY_MAX_CONTENT_CHARS` | No | `10000` | Max memory size | |
 | `IBEX_MEMORY_MAX_TAGS` | No | `20` | Max tags | |
 | `IBEX_MEMORY_QUARANTINE_INJECTION_THRESHOLD` | No | `0.70` | Quarantine if injection risk > threshold | Prompt-injection only — not PII |
@@ -472,7 +605,10 @@ Preferred starting models in the roadmap: **GPU/prod** `bge-m3` (1024-dim); **CP
 | `IBEX_MEMORY_NEAR_DUPLICATE_CANDIDATE_LIMIT` | No | `10` | Max near-dup candidates from `VectorStore.search` | |
 | `IBEX_MEMORY_CONFLICT_DETECTION_ENABLED` | No | `true` | Run temporal conflict stage after near-dup (ADR-0056) | |
 | `IBEX_MEMORY_VECTOR_SEARCH_MIN_SIMILARITY` | No | `0.70` | Default min similarity | |
-| `IBEX_MEMORY_SEARCH_FALLBACK_ENABLED` | No | `true` | Supplement sparse vector hits with GIN full-text search (m3.D.1) | Metric: `ibex_memory_search_fallback_total{triggered}` |
+| `IBEX_MEMORY_SEARCH_FALLBACK_ENABLED` | No | `true` | Supplement sparse vector hits with GIN full-text search when the vector page is short (m3.D.1) | Ignored for searchable queries when hybrid is on; metric `ibex_memory_search_fallback_total{triggered}` |
+| `IBEX_MEMORY_CONFLICT_SUPPRESSION_ENABLED` | No | `true` | Drop the lower-ranked side of an unresolved conflict (pending escalation) from search and `/hot` results; off returns both sides | Scope is the memory service only: context assembly keeps its own collapse (ADR-0094). A page that suppression no longer shortens may also skip the full-text backfill; the 5.C.2 `full_graph` mode compares the two behaviours |
+| `IBEX_MEMORY_SEARCH_HYBRID_ENABLED` | No | `false` | Run the GIN full-text channel in parallel with vector ANN for every searchable query and fuse by reciprocal rank fusion (5.A.1/5.A.2) | Metric: `ibex_memory_search_hybrid_total{vector,full_text}`; default-on waits for the 5.C.1 gold set |
+| `IBEX_MEMORY_SEARCH_RRF_K` | No | `60` | Reciprocal rank fusion constant, `1..1000`; `score(d) = Σ 1/(k + rank)` (Cormack et al. 2009; Elasticsearch `rank_constant` default) | Only read when hybrid is enabled |
 | `IBEX_MEMORY_HOT_CACHE_TTL_SECONDS` | No | `3600` | Cache TTL for hot memories | |
 | `IBEX_HNSW_EF_SEARCH` | No | `64` | Default per-query HNSW `ef_search` | Tune from recall/latency benches; applied via `SET LOCAL` |
 | `IBEX_MEMORY_EMBEDDING_BASE_URL` | No | `http://127.0.0.1:8004` | Embedder service base URL | Client: `app/clients/embedding.py` |
@@ -480,8 +616,23 @@ Preferred starting models in the roadmap: **GPU/prod** `bge-m3` (1024-dim); **CP
 | `IBEX_MEMORY_EMBEDDING_TIMEOUT_SECONDS` | No | `30.0` | Embedder read timeout | |
 | `IBEX_MEMORY_EMBEDDING_CONNECT_TIMEOUT_SECONDS` | No | `2.0` | Embedder connect timeout | |
 | `IBEX_MEMORY_EMBEDDING_MAX_RETRIES` | No | `2` | Retries for 429/502/503 + transport | |
-| `IBEX_MEMORY_HYBRID_ENABLED` | Planned **5** | `false` | Enable dense+sparse hybrid retrieval | Feature flag |
-| `IBEX_MEMORY_RERANK_ENABLED` | Planned **5** | `false` | Cross-encoder rerank on fused top-K | Degrade if TEI unavailable |
+| `IBEX_MEMORY_EMBEDDING_MODEL` | No | `bge-m3` | Model id recorded on every vector the write path produces. The stored identity is `id`, or `id@revision` when `IBEX_MEMORY_EMBEDDING_MODEL_REVISION` is set | Non-empty; the composite must fit the 256-character `ibex_core.memories.embedding_model` column (`memories_embedding_model_len_chk`). This is the operator's declaration, not the embedder's reported `model_id` — nothing compares the two |
+| `IBEX_MEMORY_EMBEDDING_MODEL_REVISION` | No | (empty) | Weights revision of the embedding model (digest, tag, or build), appended to the model id as `@revision` so two revisions cannot share one stored identity | Trimmed; empty means revisions are not distinguished and the recorded value stays the bare id (byte-identical to rows written before the setting existed). The composite is what a search fence must match |
+| `IBEX_MEMORY_RERANK_ENABLED` | No | `false` | Cross-encoder rerank of the fused hybrid window via TEI `POST /rerank` (5.A.3) | Requires hybrid retrieval; metric `ibex_memory_rerank_total{result}` (`applied`, `degraded`, `emptied`, `skipped`) |
+| `IBEX_MEMORY_RERANK_BASE_URL` | No | `http://127.0.0.1:8006` | TEI reranker base URL | Only read when rerank is enabled |
+| `IBEX_MEMORY_RERANK_API_TOKEN` | No | (none) | Optional bearer for the reranker | Never logged |
+| `IBEX_MEMORY_RERANK_TIMEOUT_MS` | No | `100` | Hard stop for the whole rerank stage (all `POST /rerank` batches); it does not bound the rest of the request | Lower it below the caller's remaining budget |
+| `IBEX_MEMORY_RERANK_CONNECT_TIMEOUT_MS` | No | `50` | Reranker connect timeout | |
+| `IBEX_MEMORY_RERANK_MAX_RETRIES` | No | `0` | Retries inside the rerank budget | `0` keeps the read path inside its deadline |
+| `IBEX_MEMORY_RERANK_MAX_CANDIDATES` | No | `50` | Upper bound on documents sent to the reranker per search (`1..50`) | The reranker never sees the corpus |
+| `IBEX_MEMORY_RERANK_CLIENT_BATCH_SIZE` | No | `32` | Documents per `POST /rerank` request (`1..64`); larger windows are split into concurrent requests | Must not exceed the TEI server's `--max-client-batch-size` (default `32`). Above it, a search whose window holds more documents than the server limit gets `413` and degrades to the fused order; windows at or below the limit still succeed. Startup warns when the largest possible request would exceed `32` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | (none) | OTLP/HTTP collector endpoint (e.g. `http://collector:4318/v1/traces`); empty disables span export while keeping context propagation. `https://c.example?tenant=memory` becomes `https://c.example/v1/traces?tenant=memory`; a non-`http(s)` scheme disables export | Alias: `IBEX_OTEL_EXPORTER_OTLP_ENDPOINT`. Transport follows the scheme: `https://` is TLS and `http://` is cleartext, matching the worker and the Go gRPC exporter (ADR-0019, §14) |
+| `OTEL_SAMPLE_RATIO` | No | `0.01` | Root span sampling ratio (`0.0..1.0`) via `ParentBased(TraceIdRatioBased)`; invalid or out-of-range values fall back to `0.01` | Subordinate spans continue the parent sampling decision |
+| `OTEL_SERVICE_NAME` | No | `IBEX_SERVICE_NAME`, then `ibex-memory` | `service.name` resource attribute | ADR-0019 §2 fallback chain |
+| `OTEL_SERVICE_VERSION` | No | `dev` | `service.version` resource attribute | |
+| `OTEL_DEPLOYMENT_ENVIRONMENT` | No | `IBEX_ENV`, `IBEX_MEMORY_ENV`, then `development` | `deployment.environment` resource attribute | |
+| `OTEL_TRACES_SAMPLER` | No | (not read) | **Not consulted**; the memory service passes an explicit sampler | `OTEL_SAMPLE_RATIO` is authoritative; setting this logs one warning at startup |
+| `OTEL_EXPORTER_OTLP_HEADERS` | No | (none) | Collector auth headers as comma-separated `key=value` pairs; the value must be URL-encoded (`Authorization=Bearer%20<token>`) | Put collector credentials here, not in the endpoint URL. The exporter logs the request URL when a flush fails; the service redacts the query string and userinfo from those records, but header auth is the supported path |
 
 ### Worker service (Celery — m3.5.A.1+)
 
@@ -495,7 +646,11 @@ worker unless explicitly aliased in a future milestone.
 | `IBEX_WORKER_RESULT_BACKEND` | Conditional | derived | Full Celery result-backend URL | Result-only override |
 | `IBEX_EXTRACTION_REDIS_URL` | No | falls back to `REDIS_URL` | Shared Redis base for **both** derived broker and result URLs | Not broker-only |
 | `IBEX_WORKER_REDIS_URL` | No | falls back to `REDIS_URL` | Alias of shared Redis base | Same derivation as `REDIS_URL` |
-| `IBEX_WORKER_MAINTENANCE_BEAT_SECONDS` | No | `300` | Beat interval for maintenance noop sweep | Tunable in tests |
+| `IBEX_WORKER_MAINTENANCE_BEAT_SECONDS` | No | `300` | Beat interval for scheduled maintenance and billing sweeps | Tunable in tests |
+| `IBEX_WORKER_FAILED_TASKS_SCRUB_DAYS` | No | `7` | Age at which `failed_tasks` payload columns (`args`, `kwargs`, `exception_message`, `traceback`) are overwritten with `[scrubbed]`/`[]`/`{}` (P1-21) | Row keeps its forensic shape; must be less than the retention window |
+| `IBEX_WORKER_FAILED_TASKS_RETENTION_DAYS` | No | `30` | Age at which the `failed_tasks` row is deleted (P1-21) | |
+| `IBEX_WORKER_IDEMPOTENCY_LEDGER_RETENTION_HOURS` | No | `24` | Age after finalize at which an `idempotency_ledger` row is deleted (P2-12) | Only `state='finalized'` rows are removed; a live claim is never pruned |
+| `IBEX_WORKER_USAGE_FACTS_RETENTION_MONTHS` | No | `13` | Whole calendar months of `ibex.usage_facts` kept before the month partition is dropped (P2-15) | Needs `CLICKHOUSE_DSN`; the Postgres windows run without it, and this window runs without PostgreSQL |
 | `IBEX_WORKER_RESULT_EXPIRES_SECONDS` | No | `3600` | Result TTL when `ignore_result=False` | Global default ignores results |
 | `IBEX_WORKER_WORKER_CONCURRENCY` | No | `4` | Worker concurrency | Compose/Makefile may override |
 | `IBEX_WORKER_WORKER_HOSTNAME` | No | `ibex-worker@%h` | Celery nodename for inspect/health | `%h` = hostname |
@@ -504,17 +659,20 @@ worker unless explicitly aliased in a future milestone.
 | `IBEX_WORKER_METRICS_PORT` | No | `8006` | Prometheus `/metrics` HTTP port | Memory service uses `8005` |
 | `IBEX_WORKER_ENQUEUE_PORT` | No (**3.5.D.4**) | `8007` | Starlette port for `POST /internal/extraction/enqueue` and `GET /health` | Co-located with Celery worker (ADR-0072) |
 | `IBEX_WORKER_ENQUEUE_HOST` | No (**3.5.D.4**) | `127.0.0.1` | Bind host for enqueue HTTP | Containers set `0.0.0.0` explicitly for probes |
-| `IBEX_WORKER_ENQUEUE_API_TOKEN` | Yes* (**3.5.D.4**) | (none) | Static Bearer for proxy→worker enqueue | **No non-empty default.** Missing/blank → enqueue HTTP server does not start (fail-closed enablement). `POST /internal/extraction/enqueue` uses `hmac.compare_digest`. Probe `GET /health` stays unauthenticated (liveness only; no secrets), matching embedder `/health`. Secret; never logged |
+| `IBEX_WORKER_ENQUEUE_API_TOKEN` | Yes* (**3.5.D.4**) | (none) | Static bearer for proxy→worker enqueue transport authentication only; the tenant authority is the signed `x-ibex-claim` verified with `IBEX_WORKER_ENQUEUE_CLAIM_KEY` | **No non-empty default.** Missing/blank → enqueue HTTP server does not start (fail-closed enablement). `POST /internal/extraction/enqueue` compares the bearer with `hmac.compare_digest` (401 on mismatch), then verifies `x-ibex-claim` — v1, HMAC-SHA256, 60 s TTL with 5 s skew — and refuses a body naming a different org/agent/session (403) (`services/worker/app/enqueue_http.py`). Probe `GET /health` stays unauthenticated (liveness only; no secrets), matching embedder `/health`. Secret; never logged |
+| `IBEX_WORKER_ENQUEUE_CLAIM_KEY` | Yes* (**3.5.D.4**) | (none) | Shared HMAC-SHA256 key the worker verifies `x-ibex-claim` with; must differ from the bearer `IBEX_WORKER_ENQUEUE_API_TOKEN` | **No non-empty default.** Missing/blank/equal-to-bearer fails closed: the enqueue HTTP server does not start (logs `worker_enqueue_http_disabled` with an env-var-only reason), `GET /ready` returns 503, and `POST /internal/extraction/enqueue` returns 403 `claim_invalid`. One active key; rotation has no grace period and old-key claims are rejected. Secret; never logged |
 | `IBEX_WORKER_EXTRACTION_PROVIDER` | No | `openai` | Extraction LLM backend: `openai` or `vllm` | Alias: `EXTRACTION_PROVIDER`. Fail-closed at first extract if required secrets/URL missing |
 | `OPENAI_API_KEY` | Conditional | (none) | Bearer token for hosted OpenAI extraction | Required when provider=`openai`. Alias: `IBEX_WORKER_OPENAI_API_KEY` |
 | `IBEX_WORKER_EXTRACTION_OPENAI_MODEL` | No | `gpt-4o-mini` | OpenAI model id | |
 | `IBEX_WORKER_EXTRACTION_VLLM_MODEL` | No | `Qwen2.5-14B-Instruct` | vLLM served model id | Use `Qwen2.5-7B-Instruct` if 14B VRAM is too large |
 | `IBEX_WORKER_EXTRACTION_BASE_URL` | Conditional | (none) | vLLM OpenAI-compatible base URL | Required when provider=`vllm`. Aliases: `IBEX_WORKER_EXTRACTION_VLLM_BASE_URL`, `EXTRACTION_BASE_URL` |
+| `IBEX_ORG_DELETION_DEPLOYED_STORES` | No | (none) | Stores the org-deletion task may purge; the profile sets `postgres,redis` so deletion can remove both projections | Required for `DELETE /v1/organizations/{org_id}` to run fully |
 | `IBEX_WORKER_MEMORY_BASE_URL` | Conditional | (none) | Memory service origin for `POST /v1/memories` | Alias: `MEMORY_BASE_URL` |
 | `IBEX_WORKER_MEMORY_API_TOKEN` | Conditional | (none) | Bearer token with `memory:write` | Alias: `MEMORY_API_TOKEN` |
 | `CLICKHOUSE_DSN` | No | (none) | HTTP DSN for `ibex.llm_traces` | Empty → skip insert (fail-open) + metric. Alias: `IBEX_WORKER_CLICKHOUSE_DSN` |
 | `POSTGRES_DSN` | Conditional | (none) | Alias for worker dead-letter DSN | Required when dead-letter persistence enabled |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | (none) | OTLP gRPC collector endpoint | Same semantics as Go services (ADR-0019) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | (none) | OTLP gRPC collector endpoint | Same scheme semantics as Go services (ADR-0019): `https://host:4317` exports over TLS (system root CAs, or `OTEL_EXPORTER_OTLP_CERTIFICATE`), while `http://host:4317` and a schemeless `host:4317` export cleartext. `insecure=True` is passed but the exporter overrides it for an `https` endpoint (P1-16, §14) |
+| `OTEL_EXPORTER_OTLP_HEADERS` | No | (none) | Collector auth headers as gRPC metadata (`Authorization=Bearer%20<token>`) | A credential: sent with every export, readable on the wire whenever the endpoint is not `https://`. See §14 |
 | `OTEL_SAMPLE_RATIO` | No | `0.01` | Trace sampling ratio (0–1) | Worker reads directly (no `IBEX_WORKER_` prefix) |
 | `OTEL_SERVICE_NAME` | No | `ibex-worker` | OTel resource `service.name` | Fallback when unset |
 | `REDIS_URL` | No | `redis://127.0.0.1:6379/0` | Shared Redis base when worker URL unset | Dev default in `Settings` |
@@ -536,16 +694,20 @@ Production (`IBEX_ENV=production`): require `IBEX_WORKER_BROKER_URL` or one of
 | `IBEX_CONTEXT_PACKER_MAX_CONSECUTIVE_SKIPS` | No | `5` | Greedy consecutive-skip stop (also in §9) |
 | `IBEX_CONTEXT_FORMATTER_NONCE_BYTES` | No | `16` | `secrets.token_urlsafe` nbytes for **per-assembly** memory delimiter nonce (1..64; [ADR-0070](../engineering/adr/0070-context-formatter-ordering-nonce.md)) |
 | `IBEX_CONTEXT_MEMORY_BASE_URL` | Conditional | (none) | Memory service base URL for hot/cold HTTP |
-| `IBEX_CONTEXT_MEMORY_API_TOKEN` | Conditional | (none) | Bearer token with `memory:read` |
+| `IBEX_CONTEXT_MEMORY_API_TOKEN` | Conditional | (none) | Bearer token with `memory:read` bound to one org. Context also sends `X-Ibex-Org-Id` for the org it is assembling for; memory refuses a mismatch with 403 `ORG_MISMATCH` before any read and a non-UUID value with 400 (`services/context/app/clients/memory.py`:30; `services/memory/app/deps.py`:112-147`). An absent header keeps the token's org, so an older context deployment still works | Secret; never logged. The header can only narrow access — the tenant is still derived from the validated token |
 | `IBEX_CONTEXT_REDIS_URL` / `REDIS_URL` | Conditional | (none) | Redis for directive cache envelope |
 | `IBEX_CONTEXT_DEADLINE_MS` | No | `40` | Server-side retrieval wall for AssembleContext; effective wait `min(IBEX_CONTEXT_TIMEOUT, deadline)` ([ADR-0071](../engineering/adr/0071-context-grpc-degradation-deadline.md)) |
-| `IBEX_CONTEXT_GRPC_ADDR` | No | `127.0.0.1:9092` | ContextAssemblyService bind address (`python -m app`) |
+| `IBEX_CONTEXT_GRPC_ADDR` | No | `127.0.0.1:9092` | ContextAssemblyService bind address (`python -m app`); must be a loopback IP literal (`127.0.0.1` or `::1`) — hostnames are rejected rather than resolved — or the server refuses to start ([ADR-0096](adr/0096-context-grpc-caller-authentication.md)) |
+| `IBEX_CONTEXT_GRPC_SERVICE_TOKEN` | Yes | (none) | Shared caller token compared against the `x-ibex-context-service-token` metadata entry on every RPC; 32–512 characters of `[A-Za-z0-9_-]`. Secret; never logged. The server refuses to start without it and refuses a value equal to `IBEX_CONTEXT_MEMORY_API_TOKEN` |
 | `IBEX_CONTEXT_P95_TARGET_MS` | No | `50` | Target p95 | Alerting/benchmarks |
-| `IBEX_CONTEXT_MAX_MEMORIES` | No | `20` | Max memories injected |
+| `IBEX_CONTEXT_MAX_MEMORIES` | No | `20` | Memories injected per assembly when the request sets no `max_memories`; a request cap (1–100) wins, `0` disables the server cap (unlimited) |
 | `IBEX_CONTEXT_RESPONSE_RESERVE_RATIO` | No | `0.15` | Reserve for model output |
-| `IBEX_CONTEXT_SAFETY_BUFFER_RATIO` | No | `0.10` | Buffer to avoid overflow |
 
-Proxy client switches for assembly live in §9 (`IBEX_CONTEXT_ENABLED`, `IBEX_CONTEXT_GRPC_TARGET`, `IBEX_CONTEXT_ASSEMBLE_TIMEOUT`, …).
+`IBEX_CONTEXT_SAFETY_BUFFER_RATIO` is not configurable: the safety buffer is a per-tokenizer-family value in the capability catalog (`services/context/app/data/model_capabilities.v1.json`), applied at `services/context/app/budget.py`; an env override would be a second source of truth.
+
+Proxy client switches for assembly live in §9 (`IBEX_CONTEXT_ENABLED`, `IBEX_CONTEXT_GRPC_TARGET`, `IBEX_CONTEXT_GRPC_SERVICE_TOKEN`, `IBEX_CONTEXT_ASSEMBLE_TIMEOUT`, …).
+
+Caller authentication here is a shared-secret check, not per-user identity: `principal_context` must be present and its `org_id`/`agent_id` must equal the request selectors, the directive key and memory hits are derived from that principal, and the bind is loopback-only. Unauthenticated access is closed; a token holder can still assert any principal, and tenant isolation remains a proxy-side property. There is no TLS and no principal signing at this boundary ([ADR-0096](adr/0096-context-grpc-caller-authentication.md)).
 
 ### Ranking weights (defaults)
 
@@ -568,14 +730,17 @@ Used by: **`services/mcp-memory/`** — see [MCP_SERVER.md](MCP_SERVER.md) and [
 
 | Variable | Required | Default | Description | Notes |
 |----------|----------|---------|-------------|-------|
-| `IBEX_ENV` | No | `development` | Environment name | `production` forbids stdio |
+| `IBEX_ENV` | No | `development` | Environment name: `development`, `staging`, or `production`; unknown values are rejected at startup | `development` is refused for HTTP on a non-loopback `IBEX_MCP_HOST`; `production` forbids stdio |
 | `IBEX_MCP_TRANSPORT` | No | `streamable_http` | `streamable_http` \| `stdio` | `stdio` is dev-only |
 | `IBEX_MCP_ALLOW_STDIO` | No | `false` | Explicit stdio gate | Required with `stdio` |
-| `IBEX_MCP_HOST` | No | `127.0.0.1` | HTTP bind host | Containers must set `0.0.0.0` explicitly |
+| `IBEX_MCP_HOST` | No | `127.0.0.1` | HTTP bind host | Non-loopback bind refuses `development`; containers set `0.0.0.0` only with `staging` or `production` |
 | `IBEX_MCP_PORT` | No | `8090` | HTTP listen port | |
 | `IBEX_MCP_RESOURCE_URL` | No | `http://127.0.0.1:8090/mcp` | Public MCP resource URL | Used in auth challenge metadata; production requires non-loopback HTTPS |
 | `IBEX_MCP_AUTH_SERVER_URL` | No | `http://127.0.0.1:8080` | AS URL advertised in protected-resource metadata | Discovery hook only; production requires non-loopback HTTPS |
-| `IBEX_AUTH_GRPC_ADDR` | Yes (HTTP mode) | `127.0.0.1:9091` | Auth `ValidateToken` target | Insecure channel only for loopback/private IP or mesh short name (e.g. `auth`) |
+| `IBEX_MCP_ALLOWED_HOSTS` | No | (empty) | Comma-separated exact Host allow-list for DNS-rebinding protection (`host`, `host:port`, or wildcard port `host:*`); alias `IBEX_MCP_ALLOWED_HOSTS_CSV` | Outside development, an empty list rejects `/mcp` with 421 (fail closed; no default host — service optional/default-off and not launched by the supported `v1-single-node` profile). Bearer auth runs before transport validation. For POST requests the SDK first requires `Content-Type: application/json` (missing or invalid returns 400); Host 421 and Origin 403 checks apply only after it passes, and GET/non-POST requests have no Content-Type precheck. Development disables DNS-rebinding protection entirely, so allow-lists are not enforced there (the separate loopback bind rule still applies). Only the raw `Host` header is checked; `X-Forwarded-Host` is not trusted |
+| `IBEX_MCP_ALLOWED_ORIGINS` | No | (empty) | Comma-separated Origin allow-list for DNS-rebinding protection; alias `IBEX_MCP_ALLOWED_ORIGINS_CSV` | When DNS-rebinding protection is enabled, requests with no `Origin` header or an empty `Origin` value pass the Origin check; any nonempty `Origin` must match an entry, and an empty list rejects a nonempty/unlisted Origin with 403. Raw request header only; forwarded headers are not trusted |
+| `IBEX_AUTH_GRPC_ADDR` | Yes (HTTP mode) | `127.0.0.1:9091` | Auth `ValidateToken` target | TLS 1.2+ outside development with the required CA; development may use plaintext only for loopback/private IP or mesh short name (e.g. `auth`) |
+| `IBEX_AUTH_GRPC_CA_FILE` | Outside development | (empty) | PEM CA bundle used to verify the AuthService gRPC certificate | Required outside development; the MCP memory Auth channel uses TLS 1.2+ with that CA. Development may omit it for the trust-gated plaintext path |
 | `IBEX_MCP_AUTH_TIMEOUT_MS` | No | `50` | Per-call auth deadline | Fail closed on timeout |
 | `IBEX_MCP_CLICKHOUSE_URL` | No | (empty) | ClickHouse HTTP base for audit inserts (include credentials when required, e.g. `http://<user>:<password>@127.0.0.1:8123`; compose-dev fixture uses `CLICKHOUSE_PASSWORD` from `infra/compose/dev/.env`) | Empty → logging sink |
 | `IBEX_MCP_AUDIT_QUEUE_SIZE` | No | `1024` | Async audit queue depth | Drops + metric when full |
@@ -657,12 +822,110 @@ Used by: **all services**
 | `OTEL_SERVICE_NAME` | Yes* | from `IBEX_SERVICE_NAME` | OTel service name |
 | `OTEL_SERVICE_VERSION` | No | `dev` | Binary version tag |
 | `OTEL_DEPLOYMENT_ENVIRONMENT` | No | from `IBEX_ENV` | `development`, `staging`, `production` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | (none) | OTLP gRPC collector as `host:port` (e.g. `127.0.0.1:4317`); empty = noop. `http://` / `https://` prefixes are stripped (ADR-0051 local LGTM: `make observability-up`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | (none) | OTLP gRPC collector as `host:port` (e.g. `127.0.0.1:4317`); empty = noop. Port is required in every supported form: `https://host:port[/path]` normalizes to `host:port` with TLS; `http://host:port[/path]` and schemeless `host:port` normalize to `host:port` and export cleartext. Missing host or port, invalid ports, URL userinfo, malformed URLs, and non-`http(s)` schemes (e.g. `ftp://`) return a `ConfigFromEnv` error instead of being stripped or passed through (ADR-0051 local LGTM: `make observability-up`) | **The scheme is authoritative.** `OTEL_EXPORTER_OTLP_INSECURE` / `OTEL_EXPORTER_OTLP_TRACES_INSECURE` cannot downgrade `https://` or upgrade `http://`/schemeless. `https://` verifies with system roots by default or the configured CA file; Go sets minimum TLS 1.2. See [Export transport and collector credentials](#export-transport-and-collector-credentials-p1-16) |
+| `OTEL_EXPORTER_OTLP_HEADERS` | No | (none) | Collector auth headers sent as gRPC metadata on every export (`key=value` pairs, comma-separated, URL-encoded) | A credential, not a label: readable on the wire whenever the export is cleartext (`http://` or schemeless endpoints), and carried inside TLS for `https://` endpoints. See [Export transport and collector credentials](#export-transport-and-collector-credentials-p1-16) |
+| `OTEL_EXPORTER_OTLP_INSECURE` | No | (not consulted for transport) | Accepted by the OTel environment reader but does not change IBEX's transport decision | Scheme is authoritative: `true` cannot downgrade an `https://` endpoint and `false` cannot upgrade an `http://` or schemeless endpoint |
+| `OTEL_EXPORTER_OTLP_TRACES_INSECURE` | No | (not consulted for transport) | Trace-specific alias for `OTEL_EXPORTER_OTLP_INSECURE`; same scheme-authoritative behavior | Takes precedence over the generic variable only in the OTel reader; neither can override the endpoint scheme |
+| `OTEL_EXPORTER_OTLP_CERTIFICATE` | No | system roots | Path to a PEM CA bundle used to verify the collector on `https://` endpoints | Unreadable, empty, or malformed files make `ConfigFromEnv` return an error (fail closed), even when the endpoint is cleartext or empty |
+| `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` | No | falls back to `OTEL_EXPORTER_OTLP_CERTIFICATE` | Trace-specific CA bundle path; takes precedence over the generic variable when set | Same fail-closed validation; a trace-specific path that is invalid is an error even if the generic path is valid |
+| `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` | No | (none) | Path to a PEM client certificate for mTLS | Must be paired with `OTEL_EXPORTER_OTLP_CLIENT_KEY`; an incomplete pair, unreadable/empty/malformed file, or mismatched key returns a `ConfigFromEnv` error |
+| `OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE` | No | falls back to `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` | Trace-specific client certificate path; takes precedence over the generic variable when set | Same pairing and fail-closed rules |
+| `OTEL_EXPORTER_OTLP_CLIENT_KEY` | No | (none) | Path to the PEM private key for `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` | Must be paired with a client certificate; validated fail-closed |
+| `OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY` | No | falls back to `OTEL_EXPORTER_OTLP_CLIENT_KEY` | Trace-specific client key path; takes precedence over the generic variable when set | Same pairing and fail-closed rules |
 | `OTEL_SAMPLE_RATIO` | No | `0.01` | Fraction of root spans sampled (`ParentBased` + `TraceIDRatio`) |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | No | `grpc` | Reserved; Phase 1 uses gRPC only |
 | `OTEL_PROPAGATORS` | No | `tracecontext,baggage` | Fixed in `packages/telemetry` (ADR-0019) |
 
 \*Required directly or via `IBEX_SERVICE_NAME` fallback.
+
+#### Export transport and collector credentials (P1-16)
+
+The endpoint scheme is authoritative for every IBEX OTLP exporter, and the
+scheme decides whether spans are encrypted on the wire.
+
+**Is this traffic encrypted?** Yes for an `https://` endpoint; no for `http://`
+or a schemeless `host:port` endpoint. For the Go services, set only the scheme:
+`OTEL_EXPORTER_OTLP_INSECURE` / `OTEL_EXPORTER_OTLP_TRACES_INSECURE` do not
+change the result in either direction.
+
+- **Go (`packages/telemetry`): the endpoint scheme decides.**
+  `parseOTLPEndpoint` (`packages/telemetry/env.go`) preserves the URL scheme
+  instead of stripping it. Port is required in every supported form:
+  `https://host:port[/path]` normalizes to
+  `host:port` with `Config.OTLPTLS = true`, while `http://host:port[/path]` and
+  schemeless `host:port` normalize to `host:port` with `OTLPTLS` false. Empty
+  disables the exporter. Missing host/port, invalid ports, URL userinfo,
+  malformed URLs, and non-`http(s)` schemes return an error from `ConfigFromEnv`
+  instead of silently changing transport.
+  For `https://`, `newTraceProvider` passes explicit
+  `otlptracegrpc.WithTLSCredentials(credentials.NewTLS(...))`; verification uses
+  the system roots by default, or `OTEL_EXPORTER_OTLP_CERTIFICATE` /
+  `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` when configured (`TRACES_` wins per
+  variable). Optional mTLS uses `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` /
+  `OTEL_EXPORTER_OTLP_CLIENT_KEY` (with the `TRACES_` variants taking
+  precedence); both members of the pair are required. The Go client sets a
+  minimum of TLS 1.2. For `http://` and schemeless endpoints, the exporter
+  passes `WithInsecure()` plus an explicit insecure dial credential so it stays
+  cleartext.
+  The explicit options override `otlptracegrpc`'s own environment handling:
+  environment-derived certificate credentials cannot upgrade an `http://` or
+  schemeless endpoint to TLS, and `OTEL_EXPORTER_OTLP_INSECURE` /
+  `OTEL_EXPORTER_OTLP_TRACES_INSECURE` (including `true` on `https://` or
+  `false` on `http://`) cannot override the scheme in either direction.
+  Certificate paths are validated while building config: a configured CA,
+  client certificate, or client key that is unreadable, empty, malformed, or an
+  incomplete/mismatched pair makes `ConfigFromEnv` return an error (fail closed)
+  even if the endpoint is cleartext or unset, and the exporter fails closed if a
+  file changes or becomes invalid before `Init`. The local transport tests in
+  `packages/telemetry/exporter_transport_test.go` cover both cleartext and TLS
+  collectors, including environment certificate variables on an `http://`
+  endpoint and `INSECURE=true` on an `https://` endpoint.
+- **The worker (`services/worker/app/telemetry.py`): the endpoint scheme decides.**
+  It passes `insecure=True`, but the OTLP gRPC exporter overrides that flag when
+  the scheme is `https` (`opentelemetry-exporter-otlp-proto-grpc` 1.45.2,
+  `OTLPExporterMixin.__init__`: `if parsed_url.scheme == "https": insecure = False`).
+  An `https://host:4317` worker endpoint opens a TLS channel verified against the
+  system root CAs, or against `OTEL_EXPORTER_OTLP_CERTIFICATE` when that is set.
+  Only `http://host:4317` and a schemeless `host:4317` export cleartext, and
+  `OTEL_EXPORTER_OTLP_INSECURE` cannot change either case, because the worker
+  passes `insecure` explicitly.
+- **The memory service** uses the OTLP/HTTP exporter, which derives TLS from the
+  endpoint scheme too: an `https://` endpoint there is encrypted, `http://` is
+  not, and a non-`http(s)` scheme disables export rather than downgrading it.
+
+**What leaves the process.** When the endpoint is set, every export carries the
+span names and attributes the sending service records — for the Go services the
+`{method} {route_template}` span name plus the HTTP method, status code, and
+request id — along with the resource attributes `service.name`,
+`service.version`, and `deployment.environment`. On a cleartext channel anyone on
+the path can read and modify them; an `https://` channel protects them in transit.
+
+**Collector credentials travel with them.** The gRPC exporters attach an
+`OTEL_EXPORTER_OTLP_HEADERS` value — for example
+`Authorization=Bearer%20<token>` — as gRPC metadata on every `Export` RPC. Over a
+cleartext channel (`http://` or a schemeless endpoint), anyone on the path can
+read that token and replay it against the collector. An `https://` endpoint
+carries it inside TLS. The redaction the services apply to logs and to the
+exporter's own failure records does not encrypt the wire, and it does not reach
+the RPC metadata at all.
+
+**Where it is a no-op.** The supported deployment profile, `v1-single-node`
+(ADR-0097), sets no `OTEL_EXPORTER_OTLP_ENDPOINT`, so no exporter is built and
+no span leaves the process. `infra/compose/test` leaves it unset too. Only
+`infra/compose/dev` defaults it to `http://host.docker.internal:4317`, which is
+a container-to-host hop on a developer machine.
+
+**How to treat it.** Use an `https://` endpoint with collector certificates
+trusted by the system roots or by the configured CA file whenever spans or
+collector headers cross a network boundary. Treat `http://` and schemeless
+endpoints as cleartext: they are appropriate only for loopback or a trusted
+development network (for example `infra/compose/dev`'s
+`http://host.docker.internal:4317` and local LGTM `make observability-up`).
+Do not put `OTEL_EXPORTER_OTLP_HEADERS` credentials on a cleartext endpoint.
+Setting `OTEL_EXPORTER_OTLP_INSECURE` or `OTEL_EXPORTER_OTLP_TRACES_INSECURE`
+does not force TLS on a cleartext endpoint or downgrade an `https://` endpoint;
+change the endpoint scheme and configure a trusted CA and client certificate
+pair as needed.
 
 **Sampling policy recommendation:**
 
@@ -681,9 +944,9 @@ Used by: **all services**
 
 ---
 
-## 15) Operator UI / Dashboard Variables (4.P.0+)
+## 15) Operator session variables (4.P.0+)
 
-Used by: **`services/dashboard`** (static SPA on Cloudflare Pages) talking to **`services/api`**.
+Used by **`services/api`** for operator session cookies and JWTs. The Console reads them through the same-origin BFF. The `DASHBOARD_*` names are legacy API config keys and are kept for compatibility.
 
 Topology and hostnames: [ADR-0078](adr/0078-operator-runtime-topology.md).
 
@@ -691,17 +954,27 @@ Topology and hostnames: [ADR-0078](adr/0078-operator-runtime-topology.md).
 
 | Environment | Operator UI | API / SSE | Cookie SameSite |
 |-------------|-------------|-----------|-----------------|
-| local | `http://localhost:3100` | `http://localhost:8010` | `Lax` |
-| preview | `https://*.ibex-harness-operator.pages.dev` | not provisioned (use local/staging API) | `None`+`Secure` if cross-site |
+| local | `http://localhost:3000` | `https://127.0.0.1:8443` via a TLS proxy | `Lax` |
+| preview | not claimed | not provisioned | `None`+`Secure` if cross-site |
 | staging | `https://operator.staging.ibexharness.com` (planned) | `https://api.staging.ibexharness.com` (planned; **no Ingress yet**) | `Strict` when same eTLD+1 |
 | production | `https://operator.ibexharness.com` (planned) | `https://api.ibexharness.com` (planned; **no Ingress yet**) | `Strict` + `Secure` + `Domain=.ibexharness.com` |
 
-### Public (safe in browser / Pages build inject)
+The Console has one public, non-secret browser setting: `NUXT_PUBLIC_IBEX_ENV`, which only labels the environment in the chrome. Credentials, upstream origins, cookies, and tenant authority stay in the server-only BFF. The BFF rejects a plain-HTTP API origin when a session cookie is present, so local development needs a TLS proxy (or the TLS fixture harness used by the live E2E suite).
+
+### Public (non-secret) Console configuration
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `NEXT_PUBLIC_API_BASE_URL` / `window.IBEX_API_BASE_URL` | Yes | `http://localhost:8010` | API/SSE origin for the operator shell (use `localhost`, not `127.0.0.1`, with UI on `localhost:3100`) |
-| `NEXT_PUBLIC_SENTRY_DSN` | No | (none) | Public Sentry DSN (safe) |
+| `NUXT_PUBLIC_IBEX_ENV` | No | `local` | Environment label rendered in the Console chrome; never a secret. |
+
+### Server-only Console BFF configuration
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `IBEX_OPERATOR_API_ORIGIN` | Yes | (none) | Server-only API origin used by the Console BFF; never exposed to the browser | Must be HTTPS when the request carries a session cookie |
+| `IBEX_OPERATOR_API_INTERNAL_ORIGIN` | No | (empty) | Server-only internal API origin used only by the Console `/ready` probe | Never exposed to the browser. Empty means liveness only (`upstream:"unchecked"`); the probe is credential-free |
+| `IBEX_OPERATOR_SESSION_COOKIE_NAME` | No | `ibex_session` | Access cookie the BFF forwards to the API |
+| `CONSOLE_READ_ONLY` | No | unset | Reserved and ignored by the Console; read-only behavior is structural (ADR-0091) |
 
 ### Cookie / CSRF / provisional JWT (set on **`services/api`**, not in the browser bundle)
 
@@ -719,8 +992,10 @@ Topology and hostnames: [ADR-0078](adr/0078-operator-runtime-topology.md).
 | `JWT_ACCESS_TOKEN_TTL_SECONDS` | No | `3600` | Access TTL | Short-lived |
 | `JWT_REFRESH_TOKEN_TTL_SECONDS` | No | `2592000` | Refresh TTL | |
 | `JWT_HMAC_SECRET` | Yes when feature on (HS256 path) | (none) | Provisional HS256 secret (≥32 bytes) | **No** `JWT_PRIVATE_KEY_PEM` alias; dual-verify logs `provisional_hs256_verify=1` |
-| `JWT_PRIVATE_KEY_PEM` | Yes (auth RS256) | (none) | Auth-only RS256 signing key | Never load on API/dashboard |
-| `DASHBOARD_JWT_PUBLIC_KEYS_PEM` | Yes when verifying RS256 | (none) | API verifies Auth-issued RS256 session/step-up JWTs | Keep server-only |
+| `JWT_PRIVATE_KEY_PEM` | Yes (auth RS256) | (none) | Auth-only RS256 signing key (other deployments only; v1-single-node uses `JWT_PRIVATE_KEY_FILE`) | Never load on the API or Console |
+| `DASHBOARD_JWT_PUBLIC_KEYS_PEM` | Yes when verifying RS256 | (none) | API verifies Auth-issued RS256 session/step-up JWTs (other deployments only; v1-single-node uses `DASHBOARD_JWT_PUBLIC_KEYS_FILE`); local verifier accepts concatenated PEM keys for matching `kid`, but replace with the single new key and do not append old keys as grace | Keep server-only; outside development API delegates to Auth's single active key |
+| `DASHBOARD_JWT_PUBLIC_KEYS_FILE` | Yes when verifying RS256 (file form) | (empty) | Path to the public-key PEM, used when the inline PEM is empty; replace the file contents with the single new public key then explicitly recreate API (in v1-single-node stop with `make v1-down`, replace the file, run `make v1-up`; `make v1-up` alone does not recreate on file-content changes) | Inline PEM wins; a set-but-unreadable/empty file fails startup. Keep server-only; do not append old keys as grace |
+| `JWT_KEY_ID` | No | `v1` | Expected `kid` in Auth-issued RS256 JWTs (alias `IBEX_API_JWT_KEY_ID`) | Must match Auth's active `kid`; mismatch rejects the token; no supported previous-key grace |
 | `IBEX_ENV` / `IBEX_API_ENV` | Yes when operator sessions are enabled | `development` only when feature is off | Explicit API profile: `development`, `staging`, or `production` | Missing explicit profile is rejected at startup when operator sessions are enabled; HMAC sessions are development-only |
 | `IBEX_OPERATOR_FEATURE_ENABLED` | No | `false` | Enables provisional `/v1/operator/session` + SSE | Default off until 4.P.1 |
 | `IBEX_OPERATOR_ALLOW_RAW_READ` | No | `false` | API per-action kill switch | See global table |
@@ -729,7 +1004,7 @@ Topology and hostnames: [ADR-0078](adr/0078-operator-runtime-topology.md).
 | `IBEX_OPERATOR_ALLOW_REPLAY` | No | `false` | API per-action kill switch | |
 | `IBEX_OPERATOR_ALLOW_SECRET_USE` | No | `false` | API per-action kill switch | |
 
-**Rule:** never put secrets in `NEXT_PUBLIC_*` or operator deep links. Never persist a PAT in `localStorage`/URL.
+**Rule:** never put secrets in public browser configuration or operator deep links. Never persist a PAT in `localStorage`/URL.
 
 ---
 
@@ -746,38 +1021,146 @@ Used by: **`infra/scripts/smoke_local.sh`** (not read by service binaries)
 
 ---
 
-## 16) Recommended `.env.example` (Top-level)
+## 15.2) v1-single-node bootstrap directory (`IBEX_V1_BOOTSTRAP_DIR`)
 
-Create `/.env.example` for convenience (dev only). Do not put secrets in it.
+Used by **`infra/scripts/dev-tool.sh`**, **`infra/scripts/gen-v1-secrets.sh`** and the `bootstrap` service's bind mount in
+`infra/compose/v1-single-node/compose.yml`. No service binary reads it.
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `IBEX_V1_BOOTSTRAP_DIR` | No | `infra/compose/v1-single-node/bootstrap` | Host directory the one-shot `bootstrap` service mounts at `/run/ibex` and writes `bootstrap.pat` into |
+
+The one-shot writes the installation's only admin PAT into this directory (directory `0700`, file `0600`). A second
+consumer of the same profile — a second Compose project, a test harness, a dependency-triggered start — that mounted the
+same directory would write into, and could replace, the credential of the installation already there. Such a consumer
+sets its own directory; the ordinary profile leaves the variable unset, so its bind source is unchanged.
+
+**Precedence** is Compose's, with the profile env file as the `--env-file`:
+
+1. a non-empty value in the process environment;
+2. otherwise a non-empty value in the selected profile env file (`infra/compose/v1-single-node/.env`, or
+   `IBEX_V1_ENV_FILE` for `gen-v1-secrets.sh`), read with `infra/scripts/lib/dotenv.py`;
+3. otherwise the profile default.
+
+A set-but-empty **process** value takes the default and does not fall through to the env file: Compose lets an empty
+shell value win over the env file, and `:-` then supplies the default. The resolver reproduces that deliberately —
+measured with Docker Compose v5.3.1: with the env file naming another directory, `IBEX_V1_BOOTSTRAP_DIR= docker compose
+--env-file .env config` still renders `<project>/bootstrap`. An empty value in the env file falls through to the default
+in the same way.
+
+**The default and an override are held to different rules.** The profile default keeps the previous behaviour:
+it is created when absent (with any missing parent), its existing mode is tightened to `0700`, and it is not refused for
+a symlinked ancestor, a non-canonical path, a foreign owner or an existing mode other than `0700`. A checkout reached
+through a symlinked `$HOME`, a bind-mounted home or a symlinked worktree therefore keeps working. The default's own
+leaf may not be a symlink: `chmod` follows it, so a link there would tighten whatever it points at (the checkout root,
+`.git`, or `/`). It is refused before anything is created or chmod-ed, and `gen-v1-secrets.sh` refuses it the same
+way: that script runs its unsafe-directory safety loop, its `.env` and master-key checks and its exported-Redis-password
+check before it resolves or prepares the bootstrap directory, so a refused generation does not create or chmod it.
+
+An **operator override** is strictly validated and refused rather than repaired. Every failure is a refusal that creates
+and modifies nothing, and says so:
+
+- absolute and canonical (`realpath -m` equals the path), ASCII only under `LC_ALL=C`;
+- no `..`, `//`, spaces, `:`, `,`, and no symlinked path component;
+- strictly inside `$HOME`, `$XDG_STATE_HOME`, `$XDG_RUNTIME_DIR` or `$TMPDIR`;
+- not `/`, not `$HOME`, and neither the profile bootstrap directory nor anything inside it. Both sides of that
+  comparison are canonicalised, so a checkout reached through a symlinked ancestor cannot hide the profile directory
+  behind its link form;
+- if it already exists it must be a directory owned by the effective user with mode `0700`. A wrong owner or mode is
+  refused, never repaired with `chown`/`chmod`.
+
+`gen-v1-secrets.sh` additionally refuses a bootstrap override that is, or lies inside, `IBEX_V1_SECRETS_DIR` or
+`IBEX_V1_CERTS_DIR`. The first is swept at the end of the run — every file set to `0444` so uid 10001 can read the
+container copies — so a PAT written there would be exposed by the generator's own permission pass; the second is the TLS
+key directory the same run writes and tightens.
+
+Only after every check passes is an override directory created with `mkdir -m 0700`, which creates the leaf only: its
+parent must already exist, and no ancestor is created or chmodded. The mode of an existing parent is **not** inspected,
+so a parent that is already group- or world-writable is accepted. What is guaranteed is narrower than "no permissive
+ancestor can hold the directory": this code never creates an ancestor with the caller's umask, never chmods one, and
+creates the leaf itself as `0700`.
+
+Every dev-tool command resolves the directory without creating it, but the two inspection commands do not check the
+same things. `v1 bootstrap-dir` **plans and validates**: it applies the precedence above, every override rule, and the
+default leaf's symlink and non-directory refusals, so it applies every refusal a start applies before it creates
+anything; a start can still fail later, at creation or at its render proof. `v1 bootstrap-bind-source`
+**only renders**: it reads the effective value, passes it to the provider and prints the bind source, without validating
+anything, so an absolute override that already exists with a foreign owner or a mode other than `0700` (or a
+non-canonical path) is printed there and refused by a start. Use `bootstrap-bind-source` to see what the provider would
+mount, not to decide whether the value is usable. Before `up` or `run`, dev-tool renders the bootstrap bind source
+through the selected provider and store and blocks the command unless it equals the resolved value. The directory is
+created only once the render agrees, so a provider that would mount another source refuses with nothing created, and the
+`build` a start runs first cannot create or tighten it ahead of that check.
+A PAT read is plan-only: `bootstrap-pat` (and the smoke's internal read) resolves the same directory but creates and
+chmods nothing, so an absent credential returns the existing missing-PAT result; only `up`/`run` after their render
+proof and `gen-v1-secrets.sh` create the directory.
+
+Only that one path is read out of the render, never the expanded configuration. The render is always performed with
+the resolved decision passed explicitly: an override is exported unchanged, and the profile default is exported as an
+**empty** value so Compose's `:-` selects the compose file's own `./bootstrap`. The empty value also reproduces a
+set-but-empty process value's precedence over the env file, and it keeps a checkout path containing `:` out of the mount
+spec until Compose has parsed it (an absolute default would fail as `too many colons`), so `bootstrap-bind-source`, a
+start and the PAT read all render the same value for any combination of process value and env-file value. Rendering the
+same value is not the same as accepting it: only a start (and `bootstrap-dir`) apply the refusals. `down` and `stop`
+never validate, but they cannot forward an unusable value either: Compose parses the mount spec for teardown too, so
+`relative/dir` fails as an undefined volume and `a:b:c:d` fails with too many colons.
+When the effective value would not parse as a mount source, the variable is omitted (and, when the profile env file
+carries it, an empty interpolation value is appended after that env file so the unusable value is not read again), so
+Compose interpolates the profile default mount spec. Only the mount spec changes: the profile fixes
+`name: ibex-v1-single-node`, so the same project is stopped by name. The command logs the omission, the reason and the
+value used; it never substitutes a different directory silently. Relaxed teardown is chosen in code by those two call
+sites; no environment variable can select it, so nothing in the invoking environment can start `up` or `run` with an
+unvalidated bind source. Under a rootful `sudo -n podman` store the decision is carried as one explicit
+`env IBEX_V1_BOOTSTRAP_DIR=<value>` argument on the compose invocation, because `sudo -n` resets the environment; an
+override crosses unchanged and the profile default crosses as an empty assignment so Compose still uses its own
+`./bootstrap`. That rootful basis is **simulated** in the test suite: a fake `sudo -n` drops the environment and a fake
+engine records what arrived. No test invokes real `sudo`.
+
+`gen-v1-secrets.sh --force` rewrites `.env` from `.env.example`, so it carries `IBEX_V1_BOOTSTRAP_DIR` across from the
+previous `.env` when that file set it, and reports the private bootstrap directory among the values it preserved.
+Without that, the isolation a second consumer configured would be lost silently even though the private directory still
+exists, and the next start and PAT read would return to the profile default.
+
+The `make v1-up` recipe orders these steps differently from that render-then-create rule, by design: it runs
+`gen-v1-secrets.sh` **before** `v1 up`, and
+the generator creates the bootstrap directory itself, after the same resolver validation and before it writes `.env` and
+the file secrets. The directory can therefore exist before the start's render proof runs. The render proof guards the
+start: a provider that would render another source still blocks `v1 up` with nothing further created. It does not guard,
+and is not claimed to guard, the generator's own creation.
+
+Inspection commands (no make targets exist for these):
 
 ```bash
-# Environment
-IBEX_ENV=development
-
-# Core endpoints
-NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
-NEXT_PUBLIC_PROXY_BASE_URL=http://localhost:8080
-
-# Redis
-REDIS_URL=redis://localhost:6379/0
-
-# Postgres (example DSN; do not commit real passwords)
-POSTGRES_DSN=postgresql+asyncpg://ibex:ibex@localhost:5432/ibex
-
-# ClickHouse (HTTP; local compose maps native protocol to host port 9002 — see infra/compose/dev/README.md)
-CLICKHOUSE_DSN=clickhouse://default:@localhost:8123/ibex
-
-# MinIO
-S3_ENDPOINT=http://localhost:9000
-S3_ACCESS_KEY=minioadmin
-S3_SECRET_KEY=minioadmin
-S3_BUCKET_SESSIONS=ibex-sessions
-S3_BUCKET_EXPORTS=ibex-exports
-
-# Observability (optional in dev)
-OTEL_ENABLED=false
-SENTRY_DSN=
+bash infra/scripts/dev-tool.sh v1 bootstrap-dir           # plans and validates every rule; creates nothing
+bash infra/scripts/dev-tool.sh v1 bootstrap-bind-source   # renders only: prints the bind source, validates nothing
 ```
+
+`bootstrap-dir` is the command whose answer a start must agree with; `bootstrap-bind-source` answers what the provider
+would mount for the effective value and deliberately does not refuse an unusable one.
+
+## 16) Local development configuration
+
+There is no root `.env.example`. The tracked Compose reference is
+[`infra/compose/dev/.env.example`](../infra/compose/dev/.env.example); invoke it explicitly:
+
+```bash
+docker compose -f infra/compose/dev/docker-compose.yml \
+  --env-file infra/compose/dev/.env.example up -d
+```
+
+Host-run services read exported process variables; copying an example file does not load it. Use the DSN that matches
+the process:
+
+```bash
+# Go Auth/Proxy
+export POSTGRES_DSN='postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable'
+
+# Python Management API
+export IBEX_API_DATABASE_URL='postgresql+asyncpg://ibex:ibex@localhost:5432/ibex'
+```
+
+The Compose reference also records the local ClickHouse HTTP/native ports (`8123`/`9002`) and MinIO API/console ports
+(`9100`/`9101`). Keep credentials local and use the service-specific reference files below for additional variables.
 
 ---
 
@@ -789,7 +1172,9 @@ Used by `.github/workflows/benchmark.yml` for cross-repo benchmark publishing an
 | --- | --- | --- | --- | --- |
 | `BENCHMARK_BOT_ENABLED` | repo variable | No | unset (disabled) | When `true`, notify jobs dispatch to `ibexharness-benchmark-bot` after successful main collects (proxy + Memory HNSW + ranking-quality + write-pipeline). Extraction Quality uses a separate notify path (`extraction_benchmark_main_complete`) from `.github/workflows/extraction-eval.yml` |
 | `BENCHMARK_BOT_SHA` | repo variable | Yes when PR comments enabled | — | Pinned commit SHA of `ibexharness-benchmark-bot` (no `main` fallback). Used by `.github/actions/setup-benchmark-bot` |
-| `BENCHMARK_BOT_RELEASE_TAG` | repo variable | Recommended | — | Release tag for prebuilt `ibex-benchmark-bot-linux-amd64` (e.g. `bot-<7-char-sha>`). Must match `BENCHMARK_BOT_SHA` short SHA or the setup action ignores it and cargo-builds |
+| `BENCHMARK_BOT_RELEASE_TAG` | repo variable | Recommended | — | Release tag for prebuilt `ibex-benchmark-bot-linux-amd64` (e.g. `bot-<7-char-sha>`). Must name `BENCHMARK_BOT_SHA` (`bot-<7>` or `v<7>`); a tag that does not match the pin **fails** the setup step, it is not ignored. The policy is `.github/actions/setup-benchmark-bot/resolve-release.sh` |
+| (digest file) | tracked | Yes | — | `.github/actions/setup-benchmark-bot/ibex-benchmark-bot-linux-amd64.sha256` must be the digest of the **same** release's asset. The action reads it before it looks at `BENCHMARK_BOT_RELEASE_TAG`, so it is required even when the tag is unset. Three things move together: `BENCHMARK_BOT_SHA`, the tag, and this file. Setting one alone now **fails** the setup step instead of quietly cargo-building |
+| `BOT_RELEASE_SHA` (bot repo) | bot repo variable | Yes | — | The pin that actually controls **publishing**: the bot's `publish-*-benchmark-data.yml` workflows check this out. It must name the same reviewed commit as `BENCHMARK_BOT_SHA`, or the run that publishes is not the code that comments. This is the pin that let publishing run five commits behind the merge-before-publish fix |
 | `BENCHMARK_BOT_DISPATCH_TOKEN` | repo secret | Yes when `BENCHMARK_BOT_ENABLED=true` | — | Fine-grained PAT with **Contents: Read and write** on `ibexharness-benchmark-bot` (required for `repository_dispatch`) |
 | `BENCHMARK_BOT_APP_ID` | repo secret | Yes when PR comments enabled | — | GitHub App ID (same as bot repo `APP_ID`; posts comments as App, not `github-actions[bot]`) |
 | `BENCHMARK_BOT_APP_PRIVATE_KEY` | repo secret | Yes when PR comments enabled | — | App PEM private key |
@@ -814,9 +1199,10 @@ Legacy `BENCHMARK_COMMENT_RENDERER_SHA` is deprecated — use `BENCHMARK_BOT_SHA
 
 ---
 
-## 17) Service-Specific `.env.example` Files (Recommended)
+## 17) Service-Specific `.env.example` Reference Files
 
-Each service should also have its own `.env.example` in its directory, e.g.:
+Tracked service files are reference lists for the variables consumed by each service; host processes do not auto-load
+them. Export their values before starting a service. Examples include:
 
 - `services/proxy/.env.example`
 - `services/auth/.env.example`
@@ -844,9 +1230,9 @@ Every service must validate configuration at startup:
 
 ## 19) Common Misconfigurations (and how we prevent them)
 
-1. **Accidentally leaking secrets via Next.js**
-   - Prevention: only use `NEXT_PUBLIC_*` for non-secret values
-   - Add lint rule: any variable name containing `KEY|SECRET|TOKEN|PASSWORD` forbidden in client bundles
+1. **Accidentally leaking secrets through public runtime config (Nuxt)**
+   - Prevention: only use `NUXT_PUBLIC_*` and `runtimeConfig.public.*` for non-secret values
+   - Add a lint rule: any variable name containing `KEY|SECRET|TOKEN|PASSWORD` forbidden in client bundles
 
 2. **Missing org filter in ClickHouse**
    - Prevention: query guard layer rejects queries missing org filter

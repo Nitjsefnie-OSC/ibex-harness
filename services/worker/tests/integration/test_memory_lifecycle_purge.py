@@ -60,11 +60,18 @@ async def _seed_org_memory(
     return org_id, agent_id, memory_id, job_id
 
 
-async def _service_scope(session: AsyncSession, org_id: str) -> None:
+async def _tenant_scope(session: AsyncSession, org_id: str) -> None:
+    """Pin the org selector for this transaction.
+
+    No app.is_service_account here: 000063 stopped every policy reading it, and
+    the documented worker integration DSN is the migration owner
+    (``infra/scripts/worker-integration-test-ci.sh``), so this fixture had
+    nothing to bypass. A capability login would skip these tests earlier, at the
+    ``failed_tasks`` probe, rather than seed them.
+    """
     await session.execute(
         text("SELECT set_config('app.current_org_id', :org, true)"), {"org": org_id}
     )
-    await session.execute(text("SELECT set_config('app.is_service_account', 'true', true)"))
 
 
 @pytest.mark.asyncio
@@ -74,9 +81,11 @@ async def test_org_postgres_purge_emits_redacted_lifecycle_event(
     engine = create_engine(Settings(database_url=migrated_postgres))
     factory = create_session_factory(engine)
     try:
-        org_id, _agent_id, memory_id, _job_id = await _seed_org_memory(factory, with_hold=False)
+        org_id, agent_id, memory_id, _job_id = await _seed_org_memory(
+            factory, with_hold=False
+        )
         async with factory() as session, session.begin():
-            await _service_scope(session, org_id)
+            await _tenant_scope(session, org_id)
             await org_deletion._stage_postgres(session, org_id=org_id)
         async with factory() as session:
             event = (
@@ -92,8 +101,19 @@ async def test_org_postgres_purge_emits_redacted_lifecycle_event(
                 text("SELECT COUNT(*) FROM ibex_core.memories WHERE id=:memory"),
                 {"memory": memory_id},
             )
+            hot_ref = await session.scalar(
+                text(
+                    """SELECT locator FROM ibex_core.memory_artifact_refs
+                       WHERE org_id=:org AND memory_id=:memory AND store='cache_hot'"""
+                ),
+                {"org": org_id, "memory": memory_id},
+            )
         assert (int(event.revision), event.event_type) == (2, "purged")
         assert remaining == 0
+        assert hot_ref == f"{org_id}:hot_memories:{agent_id}", (
+            "the purge records the hot address in the same transaction as the delete,"
+            " and the ref outlives the memory row"
+        )
     finally:
         await engine.dispose()
 
@@ -107,7 +127,7 @@ async def test_active_legal_hold_defers_org_purge(
     try:
         org_id, _agent_id, memory_id, job_id = await _seed_org_memory(factory, with_hold=True)
         async with factory() as session, session.begin():
-            await _service_scope(session, org_id)
+            await _tenant_scope(session, org_id)
             result = await org_deletion._finish_if_hold_blocked(
                 org_deletion._StageCtx(
                     job_id=job_id,
@@ -138,5 +158,57 @@ async def test_active_legal_hold_defers_org_purge(
         assert job_status == "hold_blocked"
         assert memory_count == 1
         assert event_count == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_org_postgres_purge_clears_idempotency_ledger(
+    migrated_postgres: str,
+) -> None:
+    """P0-07: an idempotency_ledger row must not abort the purge.
+
+    The ledger's agent_id was NO ACTION, so the saga's `DELETE FROM agents`
+    raised a foreign-key violation and the job could never reach succeeded.
+    """
+    engine = create_engine(Settings(database_url=migrated_postgres))
+    factory = create_session_factory(engine)
+    try:
+        org_id, agent_id, _memory_id, _job_id = await _seed_org_memory(
+            factory, with_hold=False
+        )
+        async with factory() as session, session.begin():
+            await session.execute(
+                text(
+                    """INSERT INTO ibex_core.idempotency_ledger
+                       (organization_id, agent_id, dedupe_key, request_hash, state)
+                       VALUES (:org, :agent, 'w3-ledger', repeat('a', 64), 'claimed')"""
+                ),
+                {"org": org_id, "agent": agent_id},
+            )
+
+        async with factory() as session, session.begin():
+            await _tenant_scope(session, org_id)
+            await org_deletion._stage_postgres(session, org_id=org_id)
+
+        async with factory() as session, session.begin():
+            await _tenant_scope(session, org_id)
+            ledger = (
+                await session.execute(
+                    text(
+                        "SELECT count(*) FROM ibex_core.idempotency_ledger"
+                        " WHERE organization_id = :org"
+                    ),
+                    {"org": org_id},
+                )
+            ).scalar_one()
+            agents = (
+                await session.execute(
+                    text("SELECT count(*) FROM ibex_core.agents WHERE org_id = :org"),
+                    {"org": org_id},
+                )
+            ).scalar_one()
+        assert ledger == 0
+        assert agents == 0
     finally:
         await engine.dispose()

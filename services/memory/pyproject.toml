@@ -1,10 +1,11 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ibex-memory"
 version = "0.1.0"
+license = "Apache-2.0 AND MIT"
 description = "IBEX Harness memory service (vector store + PII write stage)"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -21,6 +22,9 @@ dependencies = [
   "asyncpg>=0.29.0",
   "grpcio>=1.62.0",
   "redis>=5.0.0",
+  "opentelemetry-api>=1.27.0",
+  "opentelemetry-sdk>=1.27.0",
+  "opentelemetry-exporter-otlp-proto-http>=1.27.0",
   "prometheus-client>=0.20.0",
   "cryptography>=50.0.0",
   "presidio-analyzer>=2.2.0",
@@ -56,6 +60,12 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.ruff.lint.per-file-ignores]
+# A readiness probe must fail closed on any exception and must never return 500,
+# so the broad `except Exception` in the probe module is deliberate. The handlers
+# say why in place; BLE001 is disabled for this module only, never repository-wide.
+"app/probes.py" = ["BLE001"]
 
 [tool.coverage.run]
 source = ["app"]

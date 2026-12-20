@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Regression tests for the actor guards that exempt `dependabot[bot]` in CI.
+#
+# Two unrelated reasons, one actor. Benchmark collection needs the bot App credentials, and
+# GitHub withholds repository secrets from Dependabot runs, so the collectors must skip rather
+# than fail. The PR title check enforces an imperative subject, which a machine-generated
+# `chore(deps): Bump ...` title cannot satisfy.
+#
+# Both guards must skip the bot and must not change behaviour for any other actor.
+#
+# No YAML library: repo-guards runs this without PyYAML installed, and adding a pip install to
+# a guard step costs more than the two extractions below. Both files are hand-formatted at a
+# fixed indentation, so line extraction is exact rather than heuristic.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+pass=0
+fail=0
+ok() { printf 'PASS: %s\n' "$1"; pass=$((pass + 1)); }
+no() { printf 'FAIL: %s\n' "$1"; fail=$((fail + 1)); }
+
+# extract_run_block <workflow> <step-id>: prints the step's `run: |` body, de-indented.
+extract_run_block() {
+  awk -v want="      - id: $2" '
+    $0 == want { in_step = 1; next }
+    in_step && /^        run: \|/ { in_run = 1; next }
+    in_run {
+      # Stop at the first non-empty line that is not block content (10 spaces).
+      if ($0 !~ /^          / && $0 !~ /^[[:space:]]*$/) { exit }
+      sub(/^          /, "")
+      print
+    }
+  ' "$1"
+}
+
+# --- the memory decision, executed for real -------------------------------------------------
+extract_run_block "$ROOT/.github/workflows/memory-benchmark.yml" decide >"$WORK/decide.sh"
+if [[ ! -s "$WORK/decide.sh" ]]; then
+  no "could not extract the memory decide step"
+  printf '\n%d passed, %d failed\n' "$pass" "$fail"
+  exit 1
+fi
+
+run_decide() { # actor event filtered -> prints bench_active value
+  : >"$WORK/out"
+  ACTOR="$1" EVENT_NAME="$2" FILTERED="$3" GITHUB_OUTPUT="$WORK/out" \
+    bash "$WORK/decide.sh" >/dev/null 2>&1 || { echo "error"; return; }
+  sed -n 's/^bench_active=//p' "$WORK/out"
+}
+
+case "$(run_decide 'dependabot[bot]' pull_request true)" in
+  false) ok "dependabot pull request skips the collectors" ;;
+  *) no "dependabot pull request did not skip" ;;
+esac
+
+case "$(run_decide 'dependabot[bot]' pull_request false)" in
+  false) ok "dependabot skips even when the path filter matched" ;;
+  *) no "dependabot ran with a matching path filter" ;;
+esac
+
+case "$(run_decide 'Rick1330' pull_request true)" in
+  true) ok "a human pull request still activates on a matching filter" ;;
+  *) no "human pull request no longer activates" ;;
+esac
+
+case "$(run_decide 'Rick1330' pull_request false)" in
+  false) ok "a human pull request still skips on a non-matching filter" ;;
+  *) no "human pull request ignores the path filter now" ;;
+esac
+
+case "$(run_decide 'Rick1330' schedule '')" in
+  true) ok "a scheduled run still activates" ;;
+  *) no "scheduled run no longer activates" ;;
+esac
+
+case "$(run_decide 'Rick1330' workflow_dispatch '')" in
+  true) ok "a manual run still activates" ;;
+  *) no "manual run no longer activates" ;;
+esac
+
+# --- the benchmark decision, asserted structurally ------------------------------------------
+raw="$(grep -m1 '^      run_benchmarks: ' "$ROOT/.github/workflows/benchmark.yml" || true)"
+if [[ -z "$raw" ]]; then
+  no "could not find run_benchmarks in benchmark.yml"
+else
+  expr="${raw#      run_benchmarks: }"
+  expr="${expr#\${{ }"
+  expr="${expr% }}"
+  expr="${expr%"${expr##*[![:space:]]}"}"
+
+  case "$expr" in
+    *"github.actor != 'dependabot[bot]'"*) ok "benchmark guard excludes dependabot" ;;
+    *) no "benchmark guard does not exclude dependabot" ;;
+  esac
+
+  case "$expr" in
+    "github.actor != 'dependabot[bot]' &&"*) ok "the guard is the outermost condition" ;;
+    *) no "the guard is not outermost, so another condition could bypass it" ;;
+  esac
+
+  for condition in "github.event_name == 'schedule'" \
+    "github.event_name == 'workflow_dispatch'" \
+    "github.event_name == 'pull_request'" \
+    "github.event_name == 'push'"; do
+    case "$expr" in
+      *"$condition"*) ok "benchmark expression still carries: $condition" ;;
+      *) no "benchmark expression lost: $condition" ;;
+    esac
+  done
+fi
+
+
+# --- the PR title guard ---------------------------------------------------------------------
+title_if="$(grep -m1 '^        if: github.event.pull_request.user.login' "$ROOT/.github/workflows/semantic-pr.yml" || true)"
+case "$title_if" in
+  *"dependabot[bot]"*) ok "the PR title check exempts dependabot" ;;
+  *) no "the PR title check would reject Dependabot's capitalised subject" ;;
+esac
+
+# A guard that skips the job entirely must not also skip humans.
+case "$title_if" in
+  "        if: github.event.pull_request.user.login != 'dependabot[bot]'") ok "the title guard keys on the PR author, not the run actor" ;;
+  *) no "the title guard keys on the run actor, so a maintainer edit re-blocks the bot" ;;
+esac
+
+# The exemption must be on the step, never on the job: `semantic-pr-title` is a required
+# context, and a skipped job leaves it unreported, which blocks every Dependabot PR.
+if grep -qE "^    if: github\.event\.pull_request\.user\.login" "$ROOT/.github/workflows/semantic-pr.yml"; then
+  no "the title exemption is on the job, so the required context goes unreported"
+else
+  ok "the title exemption is on the step, so the job still reports"
+fi
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+[[ "$fail" -eq 0 ]]

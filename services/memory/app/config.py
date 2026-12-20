@@ -11,12 +11,15 @@ from app.scoring.composite import RankWeights
 
 _WEIGHT_EPS = 1e-9
 
+# ibex_core.memories.embedding_model is TEXT with memories_embedding_model_len_chk
+# (char_length <= 256). The composed identity (`id` or `id@revision`) longer than that
+# is refused before the write, not at INSERT time against a live row.
+_EMBEDDING_MODEL_MAX_CHARS = 256
+
 # Bundled CNN models in services/memory (uv.lock). Transformers / arbitrary names rejected.
+_ALLOWED_PII_SPACY_MODEL_ORDER = ("en_core_web_sm", "en_core_web_md")
 _ALLOWED_PII_SPACY_MODELS: frozenset[str] = frozenset(
-    {
-        "en_core_web_sm",
-        "en_core_web_md",
-    }
+    _ALLOWED_PII_SPACY_MODEL_ORDER
 )
 
 
@@ -40,6 +43,25 @@ class Settings(BaseSettings):
         description="Bind host (containers set IBEX_MEMORY_HOST=0.0.0.0 explicitly)",
     )
     port: int = Field(default=8005, description="Bind port")
+
+    environment: str = Field(
+        default="development",
+        validation_alias=AliasChoices("IBEX_ENV", "IBEX_MEMORY_ENV"),
+        description="Deployment profile; outside development the AuthService CA is required",
+    )
+
+    @field_validator("environment", mode="before")
+    @classmethod
+    def _normalize_environment(cls, value: object) -> str:
+        return str(value).strip().lower() or "development"
+
+    otel_endpoint: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "IBEX_OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT"
+        ),
+        description="OTLP collector endpoint (e.g. http://127.0.0.1:4318); empty disables export",
+    )
 
     database_url: str | None = Field(
         default=None,
@@ -133,6 +155,32 @@ class Settings(BaseSettings):
     embedding_connect_timeout_seconds: float = Field(default=2.0, gt=0)
     embedding_max_retries: int = Field(default=2, ge=0)
 
+    # Stored vector identity. The write path records this on every row it embeds, so
+    # ibex_core.memories.embedding_model names the generation that produced the vector
+    # instead of a literal. The default preserves the id written before it was
+    # configurable.
+    embedding_model: str = Field(
+        default="bge-m3",
+        validation_alias="IBEX_MEMORY_EMBEDDING_MODEL",
+        description=(
+            "Embedding model id; non-empty, max 256 chars "
+            "(ibex_core.memories.embedding_model). The recorded value is this id, or "
+            "`id@revision` when IBEX_MEMORY_EMBEDDING_MODEL_REVISION is set; the "
+            "composite is what lands in the column"
+        ),
+    )
+    embedding_model_revision: str = Field(
+        default="",
+        validation_alias="IBEX_MEMORY_EMBEDDING_MODEL_REVISION",
+        description=(
+            "Optional revision of the embedding model (weights digest, tag, or build), "
+            "appended to the model id as `@revision` to form the recorded identity "
+            "(`bge-m3@r1`). Empty means this deployment does not distinguish revisions "
+            "and the recorded value stays the bare id. A vector cached or indexed under "
+            "one revision must never be served as the output of another"
+        ),
+    )
+
     # PII stage (m3.C.1 / ADR-0054) — distinct from injection quarantine threshold.
     pii_redact_min_confidence: float = Field(
         default=0.70,
@@ -182,9 +230,15 @@ class Settings(BaseSettings):
     redis_timeout_seconds: float = Field(default=0.5, gt=0)
 
     auth_grpc_addr: str = Field(
-        default="127.0.0.1:8081",
+        default="127.0.0.1:9091",
         validation_alias=AliasChoices("IBEX_AUTH_GRPC_ADDR", "IBEX_MEMORY_AUTH_GRPC_ADDR"),
         description="Auth service gRPC target for ValidateToken",
+    )
+    auth_grpc_ca_file: str | None = Field(
+        default=None,
+        validation_alias="IBEX_AUTH_GRPC_CA_FILE",
+        description="CA bundle PEM used to verify AuthService gRPC TLS (ADR-0097 §4); "
+        "unset keeps the trust-gated plaintext dial",
     )
     auth_timeout_ms: int = Field(default=50, ge=1)
 
@@ -193,6 +247,86 @@ class Settings(BaseSettings):
     search_fallback_enabled: bool = Field(
         default=True,
         description="Supplement sparse vector hits with GIN full-text search (3.D.1)",
+    )
+    # Hybrid retrieval (phase 5.A.1 + 5.A.2). Off by default until the gold-set
+    # comparison in 5.C.1 reads the change as an improvement; the code path is
+    # exercised by unit and integration tests and enabled in the dev stack.
+    # ADR-0094 leaves suppression unconditional. Operators need a way to turn it off without a
+    # deploy: it can hide a memory a user expects to see, and the multi-mode benchmark compares
+    # the two behaviours on the same corpus.
+    conflict_suppression_enabled: bool = Field(
+        default=True,
+        description=(
+            "Drop the lower-ranked side of an unresolved conflict from search results. "
+            "Disabling it returns both sides. Two side effects: a page no longer shortened by "
+            "suppression may not trigger the full-text backfill that the enabled path needs, "
+            "and context assembly (which has its own collapse, ADR-0094) is unaffected."
+        ),
+    )
+    search_hybrid_enabled: bool = Field(
+        default=False,
+        description="Run the full-text channel in parallel with vector search and fuse by RRF",
+    )
+    search_rrf_k: int = Field(
+        default=60,
+        ge=1,
+        le=1000,
+        description="Reciprocal rank fusion constant (Cormack et al. 2009; Elasticsearch default)",
+    )
+    # Cross-encoder reranking (phase 5.A.3). Off by default: it adds a network hop
+    # and a model inference to the read path, and only applies to the hybrid window.
+    rerank_enabled: bool = Field(
+        default=False,
+        description="Rerank the fused hybrid window with a TEI cross-encoder before composite scoring",
+    )
+    rerank_base_url: str = Field(
+        default="http://127.0.0.1:8006",
+        description="Base URL of the TEI reranker service (POST /rerank)",
+    )
+    rerank_api_token: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("IBEX_RERANK_API_TOKEN", "IBEX_MEMORY_RERANK_API_TOKEN"),
+        description="Optional bearer token for the reranker",
+    )
+    rerank_timeout_ms: int = Field(
+        default=100,
+        ge=1,
+        le=5000,
+        description=(
+            "Wall-clock budget for the whole rerank stage, including every split "
+            "request, before degrading to the fused order; defaults to the memory "
+            "search p95 target"
+        ),
+    )
+    rerank_connect_timeout_ms: int = Field(
+        default=50,
+        ge=1,
+        le=5000,
+        description="Connect timeout for the reranker",
+    )
+    rerank_max_retries: int = Field(
+        default=0,
+        ge=0,
+        le=3,
+        description="Retries inside the rerank budget; 0 keeps the read path inside its deadline",
+    )
+    rerank_max_candidates: int = Field(
+        default=50,
+        ge=1,
+        le=50,
+        description=(
+            "Upper bound on candidates sent to the reranker per search; the client "
+            "splits the window into requests of rerank_client_batch_size"
+        ),
+    )
+    rerank_client_batch_size: int = Field(
+        default=32,
+        ge=1,
+        le=64,
+        description=(
+            "Documents per POST /rerank request; must not exceed the TEI server's "
+            "--max-client-batch-size (default 32). Larger windows are split."
+        ),
     )
 
     @field_validator("database_url", mode="before")
@@ -203,6 +337,30 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("embedding_model", mode="after")
+    @classmethod
+    def _validate_embedding_model(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("embedding_model must be non-empty")
+        if len(normalized) > _EMBEDDING_MODEL_MAX_CHARS:
+            raise ValueError(
+                "embedding_model must be at most "
+                f"{_EMBEDDING_MODEL_MAX_CHARS} characters "
+                "(ibex_core.memories.embedding_model)"
+            )
+        return normalized
+
+    @field_validator("embedding_model_revision", mode="after")
+    @classmethod
+    def _validate_embedding_model_revision(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) > _EMBEDDING_MODEL_MAX_CHARS:
+            raise ValueError(
+                f"embedding_model_revision must be at most {_EMBEDDING_MODEL_MAX_CHARS} characters"
+            )
+        return normalized
 
     @field_validator("pii_spacy_model", mode="after")
     @classmethod
@@ -219,10 +377,21 @@ class Settings(BaseSettings):
             )
             raise ValueError(msg)
         if normalized not in _ALLOWED_PII_SPACY_MODELS:
-            allowed = ", ".join(sorted(_ALLOWED_PII_SPACY_MODELS))
-            msg = f"unsupported pii_spacy_model {normalized!r}; allowed: {allowed}"
+            allowed = ", ".join(_ALLOWED_PII_SPACY_MODEL_ORDER)
+            msg = f"unsupported pii_spacy_model; allowed: {allowed}"
             raise ValueError(msg)
         return normalized
+
+    @model_validator(mode="after")
+    def _auth_ca_boundary(self) -> Settings:
+        if self.environment == "development":
+            return self
+        if not (self.auth_grpc_ca_file or "").strip():
+            raise ValueError(
+                "IBEX_AUTH_GRPC_CA_FILE is required outside development; "
+                "plaintext AuthService connections are not allowed"
+            )
+        return self
 
     @model_validator(mode="after")
     def _weights_sum_to_one(self) -> Settings:
@@ -234,7 +403,7 @@ class Settings(BaseSettings):
             + self.rank_weight_frequency
         )
         if abs(total - 1.0) > _WEIGHT_EPS:
-            msg = f"rank weights must sum to 1.0, got {total}"
+            msg = "rank weights must sum to 1.0"
             raise ValueError(msg)
         return self
 
@@ -252,3 +421,44 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def resolve_embedding_identity(explicit: str | None = None) -> str:
+    """The opaque embedding identity a stored vector is recorded under.
+
+    The identity is the model id, plus ``@<revision>`` when
+    ``IBEX_MEMORY_EMBEDDING_MODEL_REVISION`` is non-empty: ``bge-m3``, or
+    ``bge-m3@r1`` when revision ``r1`` is configured. ``@`` is the separator and the
+    value is opaque: the search fence must be given the same full string, because
+    ``ibex_core.memories.embedding_model`` compares byte-identically. With no
+    revision configured the identity is exactly the model id, so rows written before
+    the revision existed keep matching.
+
+    ``explicit`` supplies the model id when it is a non-blank string (a composition
+    root or a test pinning the identity); the revision still comes from configuration.
+    Otherwise process configuration decides. Both write-path writers resolve through
+    here so the outcome and the after-commit upsert cannot disagree about which
+    generation produced the vector.
+
+    Raises:
+        ValueError: the composed identity exceeds the 256-character
+            ``memories_embedding_model_len_chk`` limit, which would otherwise fail the
+            INSERT after the caller was told the write succeeded.
+    """
+    settings = get_settings()
+    model_id = explicit.strip() if explicit is not None else ""
+    if not model_id:
+        model_id = settings.embedding_model
+    revision = settings.embedding_model_revision
+    identity = f"{model_id}@{revision}" if revision else model_id
+    if len(identity) > _EMBEDDING_MODEL_MAX_CHARS:
+        msg = (
+            "embedding identity is "
+            f"{len(identity)} characters; ibex_core.memories.embedding_model "
+            f"accepts at most {_EMBEDDING_MODEL_MAX_CHARS} "
+            "(memories_embedding_model_len_chk). "
+            "Shorten IBEX_MEMORY_EMBEDDING_MODEL or "
+            "IBEX_MEMORY_EMBEDDING_MODEL_REVISION."
+        )
+        raise ValueError(msg)
+    return identity

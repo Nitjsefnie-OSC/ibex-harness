@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 
 from app.auth.client import StaticTokenValidator, ValidateResult
 from app.config import Settings
-from app.main import create_app
+from app.main import ApiRuntimeOverrides, create_app
+from app.rate_limit import InMemoryRateLimiter
 
 HMAC_SECRET = "test-hmac-secret-for-4p0-32b-min!!"
 CSRF_SECRET = "test-csrf-secret-for-4p0-32b-min!!"
@@ -21,7 +22,8 @@ def operator_settings(**kwargs: object) -> Settings:
     base: dict[str, object] = {
         "database_url": "postgresql+asyncpg://ibex:ibex@127.0.0.1:5432/ibex",
         "allowed_origins": "http://localhost:3100,https://operator.ibexharness.com",
-        "auth_service_token": "test-auth-service-token",
+        "auth_lifecycle_token": "test-auth-lifecycle-token",
+        "auth_issue_token": "test-auth-issue-token",
         "jwt_hmac_secret": HMAC_SECRET,
         "operator_cursor_secret": "cursor-secret-for-tests-32-bytes-min!!",
         "dashboard_csrf_secret": CSRF_SECRET,
@@ -29,16 +31,32 @@ def operator_settings(**kwargs: object) -> Settings:
         "cookie_samesite": "lax",
         "operator_feature_enabled": True,
         "environment": "development",
+        # Present so any test that switches to a protected profile satisfies
+        # the ADR-0097 §4 client CA requirement; the file is never read here.
+        "auth_grpc_ca_file": "/etc/ibex/auth-grpc-ca.pem",
     }
     base.update(kwargs)
     return Settings(**base)  # type: ignore[arg-type]
+
+
+def login_probe_result(
+    current: str = "ibex_runtime",
+    session: str | None = None,
+    *,
+    current_super: bool = False,
+    session_super: bool = False,
+) -> MagicMock:
+    """Result double whose ``.one()`` is the startup capability-login row."""
+    result = MagicMock()
+    result.one.return_value = (current, session or current, current_super, session_super)
+    return result
 
 
 def mock_engine() -> MagicMock:
     engine = MagicMock()
     engine.dispose = AsyncMock()
     conn = MagicMock()
-    conn.execute = AsyncMock()
+    conn.execute = AsyncMock(return_value=login_probe_result())
     conn.__aenter__ = AsyncMock(return_value=conn)
     conn.__aexit__ = AsyncMock(return_value=None)
     engine.connect = MagicMock(return_value=conn)
@@ -75,7 +93,11 @@ def app_client(settings: Settings, validator: StaticTokenValidator):
             inst = MagicMock()
             inst.aclose = AsyncMock()
             cls.return_value = inst
-        app = create_app(settings=settings, validator=validator)
+        app = create_app(
+            settings=settings,
+            validator=validator,
+            runtime=ApiRuntimeOverrides(rate_limiter=InMemoryRateLimiter()),
+        )
         client = TestClient(app)
         client.__enter__()
         try:
@@ -119,7 +141,11 @@ def create_operator_app(
                 return_value=MagicMock(aclose=AsyncMock()),
             ),
         ):
-            app = create_app(settings=s, validator=v)
+            app = create_app(
+                settings=s,
+                validator=v,
+                runtime=ApiRuntimeOverrides(rate_limiter=InMemoryRateLimiter()),
+            )
             with TestClient(app) as client:
                 yield app, client
 

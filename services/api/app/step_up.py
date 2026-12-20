@@ -11,7 +11,7 @@ from fastapi import Depends, Request
 from app.auth.client import ValidateResult
 from app.auth.errors import AuthFailedError, AuthUnavailableError
 from app.auth.session_refresh import AuthRPC, ConsumeStepUpParams, consume_step_up
-from app.config import Settings
+from app.config import Settings, secret_or_none
 from app.errors import ApiError
 from app.session_stub import (
     SESSION_KIND_STEP_UP,
@@ -31,7 +31,14 @@ class StepUpAction:
 
     required_permission: int
     action: str
-    session_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StepUpBinding:
+    """The identity a step-up proof must carry: the caller, never the request body."""
+
+    subject: str
+    session_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,12 +60,40 @@ def _deny_step_up() -> ApiError:
     return ApiError(code=INSUFFICIENT_PERMISSIONS, message=_STEP_UP_REQUIRED)
 
 
+def bearer_binding(token: ValidateResult, session_id: str | None = None) -> StepUpBinding:
+    """Derive the subject and session a proof binds to from the bearer token.
+
+    Issuance and verification both call this, so the two sides cannot disagree
+    about who a proof belongs to. A user token binds to its user id; a token
+    with no user (a PAT) binds to its own token id, which the caller cannot
+    choose. ``session_id`` is the verified operator session when the route has
+    one; otherwise the bearer token's own id stands in, which is what a
+    bearer-only request can actually prove.
+
+    The token-id subject is a fail-closed derivation, not a capability. No proof
+    is issued for it: AuthService's ``CreateStepUpToken`` refuses a caller with
+    no user id, and the sole action this API vouches for, ``org.delete``, is
+    owner-role gated — ``load_caller_role`` already requires a user. A userless
+    PAT therefore cannot delete an organization; scripted teardown uses a
+    user-scoped PAT plus TOTP.
+    """
+    subject = token.user_id or token.token_id
+    session = session_id or token.token_id
+    if not subject or not session:
+        raise _deny_step_up()
+    return StepUpBinding(subject=subject, session_id=session)
+
+
 def _verify_step_up_token(raw: str, settings: Settings) -> SessionClaims:
     try:
         return verify_token_opts(
             raw.strip(),
             TokenVerifyOpts(
-                secret=settings.jwt_hmac_secret if settings.environment == "development" else None,
+                secret=(
+                    secret_or_none(settings.jwt_hmac_secret)
+                    if settings.environment == "development"
+                    else None
+                ),
                 issuer=settings.jwt_issuer,
                 audience=settings.jwt_audience,
                 expect_kind=SESSION_KIND_STEP_UP,
@@ -116,16 +151,13 @@ def _resolve_step_up_proof(
     raw = request.headers.get(STEP_UP_HEADER)
     if not raw:
         raise _deny_step_up()
-    subject = token.user_id or token.token_id
-    session_id = spec.session_id or getattr(request.state, "ibex_session_id", None)
-    if not subject or not session_id:
-        raise _deny_step_up()
+    binding = bearer_binding(token, getattr(request.state, "ibex_session_id", None))
     return _StepUpProof(
         raw=raw,
         settings=_settings(request),
         token=token,
-        subject=subject,
-        session_id=session_id,
+        subject=binding.subject,
+        session_id=binding.session_id,
         action=spec.action,
         required_permission=spec.required_permission,
     )
@@ -171,8 +203,9 @@ def _enforce_local_step_up(proof: _StepUpProof) -> None:
 async def _enforce_auth_step_up(proof: _StepUpProof) -> None:
     rpc = AuthRPC(
         proof.settings.auth_grpc_addr,
-        proof.settings.auth_service_token or "",
+        secret_or_none(proof.settings.auth_lifecycle_token) or "",
         max(proof.settings.auth_timeout_ms / 1000.0, 0.2),
+        proof.settings.auth_grpc_ca_file or "",
     )
     params = ConsumeStepUpParams(
         proof.raw,

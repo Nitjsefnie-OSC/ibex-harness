@@ -56,5 +56,24 @@ def test_rank_weights_must_sum_to_one(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("IBEX_RANK_WEIGHT_USEFULNESS", "0.50")
     monkeypatch.setenv("IBEX_RANK_WEIGHT_CONFIDENCE", "0.0")
     monkeypatch.setenv("IBEX_RANK_WEIGHT_FREQUENCY", "0.0")
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc:
         Settings()
+    assert "rank weights must sum to 1.0" in str(exc.value)
+
+
+def test_auth_grpc_default_targets_auth_grpc_not_its_http_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """9091 is AuthService gRPC; 8081 is its HTTP port and cannot serve ValidateToken."""
+    monkeypatch.delenv("IBEX_AUTH_GRPC_ADDR", raising=False)
+    monkeypatch.delenv("IBEX_MEMORY_AUTH_GRPC_ADDR", raising=False)
+    assert Settings().auth_grpc_addr == "127.0.0.1:9091"
+
+
+def test_non_development_requires_auth_ca() -> None:
+    with pytest.raises(ValidationError, match="IBEX_AUTH_GRPC_CA_FILE"):
+        Settings(environment="production")
+    with pytest.raises(ValidationError, match="IBEX_AUTH_GRPC_CA_FILE"):
+        Settings(environment="production", auth_grpc_ca_file="   ")
+    Settings(environment="development")
+    Settings(environment="production", auth_grpc_ca_file="/etc/ibex/auth-grpc-ca.pem")

@@ -433,21 +433,26 @@ func assembledRouterDeps(p routerAssembleParts) proxyhttp.RouterDeps {
 		DirectiveResolver: in.infra.directiveResolver,
 		SessionStore:      in.infra.sessionStack.store, SessionCache: in.infra.sessionStack.cache,
 		CheckpointPool: in.infra.sessionStack.pool, GetOrCreateTimeout: in.cfg.SessionGetOrCreateTO,
-		EvidenceStore:     in.infra.sessionStack.evidence,
-		Health:            buildProxyHealth(in.cfg, in.infra.auth.client, in.infra.pgDB, p.tokenizerReg),
-		ProviderRegistry:  p.providerReg,
-		ModelRouter:       p.modelRouter,
-		AgentDefaults:     p.agentDefaults,
-		ResponsePipeline:  buildResponsePipeline(in.log, in.reg, in.cfg.ContextEmbedMetadata),
+		EvidenceStore:    in.infra.sessionStack.evidence,
+		Health:           buildProxyHealth(in.cfg, in.infra.auth.client, in.infra.pgDB, p.tokenizerReg),
+		ProviderRegistry: p.providerReg,
+		ModelRouter:      p.modelRouter,
+		AgentDefaults:    p.agentDefaults,
+		ResponsePipeline: buildResponsePipeline(responsePipelineWiring{
+			log: in.log, reg: in.reg,
+			embedMetadata: in.cfg.ContextEmbedMetadata,
+			toolEgress:    in.cfg.ToolEgress, toolAllowlist: in.cfg.ToolAllowlist,
+		}),
 		IdempotencyStore:  p.idempStore,
 		TerminationLedger: p.terminationLedger,
 		BudgetLedger:      p.budgetLedger,
 		ContextClient:     in.infra.ctxClients.client,
 		TurnBuffer:        in.infra.sessionStack.turnBuffer,
 		ExtractionEnqueue: extractionenqueue.New(extractionenqueue.Config{
-			BaseURL: in.cfg.WorkerEnqueueBaseURL,
-			Token:   in.cfg.WorkerEnqueueAPIToken,
-			Timeout: extractionenqueue.DefaultTimeout,
+			BaseURL:  in.cfg.WorkerEnqueueBaseURL,
+			Token:    in.cfg.WorkerEnqueueAPIToken,
+			ClaimKey: in.cfg.WorkerEnqueueClaimKey,
+			Timeout:  extractionenqueue.DefaultTimeout,
 		}),
 		CredentialResolver: newCredentialResolver(in.infra.auth.client, in.cfg.AuthValidateTimeout),
 	}
@@ -494,16 +499,17 @@ func newCredentialResolver(client authv1.AuthServiceClient, rpcTimeout time.Dura
 }
 
 func buildProxyHealth(cfg config.Config, authClient authv1.AuthServiceClient, pgDB *sql.DB, tokenizerReg *tokenizer.Registry) *healthcheck.Server {
-	healthSrv := &healthcheck.Server{
-		CriticalCheckers: map[string]healthcheck.Checker{
-			"auth_grpc": healthcheck.AuthGRPC(authClient, cfg.AuthValidateTimeout),
-			"redis":     healthcheck.RedisPing(cfg.RedisURL),
-		},
+	critical := map[string]healthcheck.Checker{
+		"auth_grpc": healthcheck.AuthGRPC(authClient, cfg.AuthValidateTimeout),
+		"redis":     healthcheck.RedisPing(cfg.RedisURL),
 	}
-	advisory := map[string]healthcheck.Checker{}
+	// Postgres is a hard dependency for directive, session, and idempotency
+	// storage: a failed SELECT 1 must fail readiness (503) rather than degrade.
 	if pgDB != nil {
-		advisory["postgres"] = healthcheck.PostgresSelect1(pgDB)
+		critical["postgres"] = healthcheck.PostgresSelect1(pgDB)
 	}
+	healthSrv := &healthcheck.Server{CriticalCheckers: critical}
+	advisory := map[string]healthcheck.Checker{}
 	if cfg.SelfHosted.Enabled {
 		advisory["selfhosted_llm"] = newSelfHostedReadyChecker(
 			cfg.SelfHosted.NormalizeBaseURL(),

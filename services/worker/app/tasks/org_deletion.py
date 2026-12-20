@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from app.celery_app import celery_app
 from app.config import get_settings
-from app.db import create_engine, create_session_factory, session_as_service_org
+from app.db import create_engine, create_session_factory, session_as_purge_org
 from app.task_names import TASK_ORG_DELETE_ORGANIZATION
 from app.tasks import org_deletion_receipts as _rcpt
 from app.tasks import org_deletion_stores as _stores
@@ -101,6 +101,28 @@ _PG_PRE_CASCADE: tuple[str, ...] = (
     "DELETE FROM ibex_core.legal_holds WHERE org_id = CAST(:org_id AS uuid) AND cleared_at IS NOT NULL",
 )
 
+# Record each memory's hot-cache address *before* the row is deleted, in the
+# same transaction. The saga's Redis stage deletes every ``{org}:hot_memories:*``
+# key, but its receipt only says that delete ran: a create that committed before
+# its ``refresh_hot`` can land after it. Without an address the erasure consumer
+# would have to accept that receipt as proof for one member and could report
+# ``complete`` while the member survived to its TTL. With the address it writes
+# the forgotten marker, ZREMs the member and checks it is gone, which is the only
+# proof that covers a late write. The ref has no FK to ``memories`` (000072), so
+# it outlives the delete by design and is the worklist entry the sweep claims.
+# One row per memory: the purge already writes one ``purged`` outbox row per
+# memory, so this doubles that row count and adds one locator (~90 bytes) each.
+_RECORD_HOT_REFS = """
+    INSERT INTO ibex_core.memory_artifact_refs (org_id, memory_id, store, locator)
+    SELECT org_id,
+           id,
+           'cache_hot',
+           CAST(org_id AS text) || ':hot_memories:' || CAST(agent_id AS text)
+      FROM ibex_core.memories
+     WHERE org_id = CAST(:org_id AS uuid)
+    ON CONFLICT DO NOTHING
+"""
+
 _CASCADE_STATEMENTS: tuple[str, ...] = (
     "DELETE FROM ibex_core.memory_feedback WHERE org_id = CAST(:org_id AS uuid)",
     "DELETE FROM ibex_core.memory_conflict_escalations WHERE org_id = CAST(:org_id AS uuid)",
@@ -123,6 +145,8 @@ _CASCADE_STATEMENTS: tuple[str, ...] = (
     "DELETE FROM ibex_core.directive_versions WHERE org_id = CAST(:org_id AS uuid)",
     "DELETE FROM ibex_core.directives WHERE org_id = CAST(:org_id AS uuid)",
     "DELETE FROM ibex_core.tokens WHERE org_id = CAST(:org_id AS uuid)",
+    # idempotency_ledger.agent_id cascades from agents (000059); the saga does
+    # not delete the ledger explicitly.
     "DELETE FROM ibex_core.agents WHERE org_id = CAST(:org_id AS uuid)",
     "DELETE FROM ibex_core.organization_invites WHERE org_id = CAST(:org_id AS uuid)",
     "DELETE FROM ibex_core.users WHERE org_id = CAST(:org_id AS uuid)",
@@ -212,9 +236,15 @@ class _PostPostgresArgs:
 async def _claim_and_purge_postgres(
     args: _ClaimPurgeArgs,
 ) -> tuple[dict[str, str] | None, list[str] | None]:
-    """Claim job + postgres purge in one txn. Returns (early_result, archived_uris)."""
+    """Claim job + postgres purge in one txn. Returns (early_result, archived_uris).
+
+    Every statement in this transaction runs as ``ibex_purge`` (``SET LOCAL``
+    inside the transaction) while ``app.current_org_id`` scopes RLS to one org:
+    the purge identity is deliberately not a member of ``ibex_service``, so the
+    tenant policies still apply.
+    """
     try:
-        async with session_as_service_org(args.factory, args.org_id) as session:
+        async with session_as_purge_org(args.factory, args.org_id) as session:
             ctx = _StageCtx(
                 job_id=args.job_id,
                 org_id=args.org_id,
@@ -239,7 +269,7 @@ async def _claim_and_purge_postgres(
             )
             return None, archived_uris
     except Exception as exc:
-        # Covers body failures and commit-on-exit from session_as_service_org.
+        # Covers body failures and commit-on-exit from session_as_purge_org.
         await _record_job_failed(
             args.factory,
             job_id=args.job_id,
@@ -264,7 +294,7 @@ async def _run_post_postgres(args: _PostPostgresArgs) -> dict[str, str]:
         raise
 
     try:
-        async with session_as_service_org(args.factory, args.org_id) as session:
+        async with session_as_purge_org(args.factory, args.org_id) as session:
             ctx = _StageCtx(
                 job_id=args.job_id,
                 org_id=args.org_id,
@@ -293,7 +323,7 @@ async def _record_job_failed(
 ) -> None:
     """Mark job failed in a fresh txn (safe after a closed/failed stage session)."""
     logger.exception("org deletion failed job_id=%s org_id=%s", job_id, org_id)
-    async with session_as_service_org(factory, org_id) as fail_session:
+    async with session_as_purge_org(factory, org_id) as fail_session:
         # Stage txn rolls back on raise — re-persist fail-closed unreachable receipts here.
         if isinstance(exc, StoreUnreachableError):
             await _upsert_receipt(
@@ -562,7 +592,15 @@ async def _resolve_archived_uris(session, *, job_id: str, org_id: str) -> list[s
 
 
 async def _stage_postgres(session, *, org_id: str) -> None:
-    for stmt in (*_PG_PRE_CASCADE, *_CASCADE_STATEMENTS):
+    """Run the PostgreSQL purge: provenance first, then evidence, then cascade.
+
+    ``_RECORD_HOT_REFS`` must run before the memories DELETE so the address is
+    recorded while its agent still exists, and it must be in this transaction so
+    a failed purge cannot leave refs for memories that were never deleted. The
+    refs carry no FK, so they survive the delete and become the erasure
+    consumer's worklist.
+    """
+    for stmt in (_RECORD_HOT_REFS, *_PG_PRE_CASCADE, *_CASCADE_STATEMENTS):
         await session.execute(text(stmt), {"org_id": org_id})
 
 

@@ -144,13 +144,15 @@ func TestUnit_SetupAuthClients_InvalidAuthCacheConfig(t *testing.T) {
 func TestUnit_AuthTransportCredentials_DevelopmentInsecure(t *testing.T) {
 	t.Parallel()
 
-	creds := authTransportCredentials("development")
-
+	creds, err := authTransportCredentials("development", "")
+	if err != nil {
+		t.Fatalf("authTransportCredentials: %v", err)
+	}
 	if creds.Info().SecurityProtocol != "insecure" {
 		t.Fatalf("protocol=%q", creds.Info().SecurityProtocol)
 	}
-	tlsCreds := authTransportCredentials("production")
-	if tlsCreds.Info().SecurityProtocol == "insecure" {
-		t.Fatal("production must use TLS")
+	_, err = authTransportCredentials("production", "")
+	if err == nil {
+		t.Fatal("production must require a per-install CA")
 	}
 }

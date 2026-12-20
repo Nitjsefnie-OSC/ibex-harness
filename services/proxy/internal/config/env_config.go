@@ -13,19 +13,28 @@ import (
 )
 
 type envConfig struct {
-	Environment               string            `env:"IBEX_ENV"`
-	ServiceName               string            `env:"IBEX_SERVICE_NAME" envDefault:"proxy"`
-	LogLevel                  string            `env:"IBEX_LOG_LEVEL" envDefault:"INFO"`
-	Port                      string            `env:"IBEX_PORT" envDefault:"8080"`
-	RedisURL                  ibexconfig.Secret `env:"REDIS_URL" secret:"true"`
-	AuthGRPCAddr              string            `env:"IBEX_AUTH_GRPC_ADDR" envDefault:"127.0.0.1:9091"`
-	AuthValidateTimeout       time.Duration     `env:"IBEX_AUTH_VALIDATE_TIMEOUT"`
+	Environment         string            `env:"IBEX_ENV"`
+	ServiceName         string            `env:"IBEX_SERVICE_NAME" envDefault:"proxy"`
+	LogLevel            string            `env:"IBEX_LOG_LEVEL" envDefault:"INFO"`
+	Port                string            `env:"IBEX_PORT" envDefault:"8080"`
+	RedisURL            ibexconfig.Secret `env:"REDIS_URL" secret:"true"`
+	AuthGRPCAddr        string            `env:"IBEX_AUTH_GRPC_ADDR" envDefault:"127.0.0.1:9091"`
+	AuthValidateTimeout time.Duration     `env:"IBEX_AUTH_VALIDATE_TIMEOUT"`
+	// The path is not key material, but the auth client contract forbids
+	// logging it, so the resolved-config debug dump redacts it too.
+	AuthGRPCCACertFile        string            `env:"IBEX_AUTH_GRPC_CA_FILE" secret:"true"`
 	PolicyPublicKeysJSON      string            `env:"IBEX_PROXY_POLICY_PUBLIC_KEYS"`
+	PolicyPublicKeysFile      string            `env:"IBEX_PROXY_POLICY_PUBLIC_KEYS_FILE"`
 	PolicyMinEpoch            int64             `env:"IBEX_PROXY_POLICY_MIN_EPOCH"`
+	DeprecationsFile          string            `env:"IBEX_PROXY_DEPRECATIONS_FILE"`
 	ContextGRPCTarget         string            `env:"IBEX_CONTEXT_GRPC_TARGET"`
 	ContextAssembleTimeout    time.Duration     `env:"IBEX_CONTEXT_ASSEMBLE_TIMEOUT"`
+	ContextGRPCServiceToken   ibexconfig.Secret `env:"IBEX_CONTEXT_GRPC_SERVICE_TOKEN" secret:"true"`
 	ContextEnabled            string            `env:"IBEX_CONTEXT_ENABLED" envDefault:"false"`
+	ContextColocated          string            `env:"IBEX_CONTEXT_COLOCATED" envDefault:"false"`
 	ContextEmbedMetadata      string            `env:"IBEX_CONTEXT_EMBED_METADATA" envDefault:"false"`
+	ToolEgress                string            `env:"IBEX_TOOL_EGRESS" envDefault:"off"`
+	ToolAllowlist             string            `env:"IBEX_TOOL_ALLOWLIST" envDefault:""`
 	MaxRequestBodyBytes       int64             `env:"IBEX_MAX_REQUEST_BODY_BYTES"`
 	RequestIDHeader           string            `env:"IBEX_REQUEST_ID_HEADER" envDefault:"X-Request-ID"`
 	TraceIDHeader             string            `env:"IBEX_TRACE_ID_HEADER" envDefault:"X-Trace-ID"`
@@ -83,6 +92,7 @@ type envConfig struct {
 	ExtractionTurnsTTL        time.Duration     `env:"IBEX_EXTRACTION_TURNS_TTL"`
 	WorkerEnqueueBaseURL      string            `env:"IBEX_WORKER_ENQUEUE_BASE_URL"`
 	WorkerEnqueueAPIToken     ibexconfig.Secret `env:"IBEX_WORKER_ENQUEUE_API_TOKEN" secret:"true"`
+	WorkerEnqueueClaimKey     ibexconfig.Secret `env:"IBEX_WORKER_ENQUEUE_CLAIM_KEY" secret:"true"`
 	TokenizerMode             string            `env:"IBEX_TOKENIZER_MODE" envDefault:"local"`
 	TokenizerAssetDir         string            `env:"IBEX_TOKENIZER_ASSET_DIR"`
 }
@@ -90,6 +100,9 @@ type envConfig struct {
 func loadFromEnv() (Config, error) {
 	envCfg, err := loadEnvConfig()
 	if err != nil {
+		return Config{}, err
+	}
+	if err := applyPolicyPublicKeysFile(&envCfg); err != nil {
 		return Config{}, err
 	}
 	return buildProxyConfig(envCfg)
@@ -238,18 +251,21 @@ func parseCSVModels(raw string) []string {
 }
 
 func baseProxyConfig(envCfg envConfig, level slog.Level) Config {
-	return Config{
-		Environment:          envCfg.Environment,
-		ServiceName:          envCfg.ServiceName,
-		LogLevel:             level,
-		Port:                 envCfg.Port,
-		RedisURL:             envCfg.RedisURL.String(),
-		AuthGRPCAddr:         envCfg.AuthGRPCAddr,
-		PolicyPublicKeysJSON: strings.TrimSpace(envCfg.PolicyPublicKeysJSON),
-		ContextGRPCTarget:    envCfg.ContextGRPCTarget,
-		RequestIDHeader:      envCfg.RequestIDHeader,
-		TraceIDHeader:        envCfg.TraceIDHeader,
-		ErrorDocsBase:        envCfg.ErrorDocsBase,
+	cfg := Config{
+		Environment:             envCfg.Environment,
+		ServiceName:             envCfg.ServiceName,
+		LogLevel:                level,
+		Port:                    envCfg.Port,
+		RedisURL:                envCfg.RedisURL.String(),
+		AuthGRPCAddr:            envCfg.AuthGRPCAddr,
+		AuthGRPCCACertFile:      strings.TrimSpace(envCfg.AuthGRPCCACertFile),
+		PolicyPublicKeysJSON:    strings.TrimSpace(envCfg.PolicyPublicKeysJSON),
+		DeprecationsFile:        strings.TrimSpace(envCfg.DeprecationsFile),
+		ContextGRPCTarget:       envCfg.ContextGRPCTarget,
+		ContextGRPCServiceToken: envCfg.ContextGRPCServiceToken.String(),
+		RequestIDHeader:         envCfg.RequestIDHeader,
+		TraceIDHeader:           envCfg.TraceIDHeader,
+		ErrorDocsBase:           envCfg.ErrorDocsBase,
 		RateLimit: RateLimitConfig{
 			DefaultRPM:   defaultRateLimitRPM,
 			OrgOverrides: map[uuid.UUID]int{},
@@ -261,23 +277,31 @@ func baseProxyConfig(envCfg envConfig, level slog.Level) Config {
 		AuthCache: AuthCacheConfig{
 			Enabled: true,
 		},
-		PostgresDSN:             envCfg.PostgresDSN.String(),
-		DirectiveCacheTTL:       envCfg.DirectiveCacheTTL,
-		SessionCacheTTL:         envCfg.SessionCacheTTL,
-		CheckpointWorkers:       envCfg.CheckpointWorkers,
-		CheckpointQueue:         envCfg.CheckpointQueue,
-		SessionGetOrCreateTO:    envCfg.SessionGetOrCreateTO,
-		SessionIdleTimeout:      envCfg.SessionIdleTimeout,
-		SessionSweepInterval:    envCfg.SessionSweepInterval,
-		ClickHouseDSN:           envCfg.ClickHouseDSN.String(),
-		ClickHouseBatchSize:     envCfg.ClickHouseBatchSize,
-		ClickHouseFlushMS:       envCfg.ClickHouseFlushMS,
-		IdempotencyTTL:          envCfg.IdempotencyTTL,
-		IdempotencyRedisTimeout: envCfg.IdempotencyRedisTO,
-		ExtractionTurnsTTL:      envCfg.ExtractionTurnsTTL,
-		WorkerEnqueueBaseURL:    strings.TrimSpace(envCfg.WorkerEnqueueBaseURL),
-		WorkerEnqueueAPIToken:   envCfg.WorkerEnqueueAPIToken.String(),
 	}
+	applyBaseStoreConfig(&cfg, envCfg)
+	return cfg
+}
+
+// applyBaseStoreConfig maps the persistence, cache, and enqueue settings that are
+// passed through unchanged before per-feature overrides run.
+func applyBaseStoreConfig(cfg *Config, envCfg envConfig) {
+	cfg.PostgresDSN = envCfg.PostgresDSN.String()
+	cfg.DirectiveCacheTTL = envCfg.DirectiveCacheTTL
+	cfg.SessionCacheTTL = envCfg.SessionCacheTTL
+	cfg.CheckpointWorkers = envCfg.CheckpointWorkers
+	cfg.CheckpointQueue = envCfg.CheckpointQueue
+	cfg.SessionGetOrCreateTO = envCfg.SessionGetOrCreateTO
+	cfg.SessionIdleTimeout = envCfg.SessionIdleTimeout
+	cfg.SessionSweepInterval = envCfg.SessionSweepInterval
+	cfg.ClickHouseDSN = envCfg.ClickHouseDSN.String()
+	cfg.ClickHouseBatchSize = envCfg.ClickHouseBatchSize
+	cfg.ClickHouseFlushMS = envCfg.ClickHouseFlushMS
+	cfg.IdempotencyTTL = envCfg.IdempotencyTTL
+	cfg.IdempotencyRedisTimeout = envCfg.IdempotencyRedisTO
+	cfg.ExtractionTurnsTTL = envCfg.ExtractionTurnsTTL
+	cfg.WorkerEnqueueBaseURL = strings.TrimSpace(envCfg.WorkerEnqueueBaseURL)
+	cfg.WorkerEnqueueAPIToken = envCfg.WorkerEnqueueAPIToken.String()
+	cfg.WorkerEnqueueClaimKey = envCfg.WorkerEnqueueClaimKey.String()
 }
 
 func applyProxyEnvOverrides(cfg *Config, envCfg envConfig) error {
@@ -285,7 +309,13 @@ func applyProxyEnvOverrides(cfg *Config, envCfg envConfig) error {
 	if err := applyContextEnabledEnv(cfg, envCfg); err != nil {
 		return err
 	}
+	if err := applyContextColocatedEnv(cfg, envCfg); err != nil {
+		return err
+	}
 	if err := applyContextEmbedMetadataEnv(cfg, envCfg); err != nil {
+		return err
+	}
+	if err := applyToolEgressEnv(cfg, envCfg); err != nil {
 		return err
 	}
 	if err := applyProxyShutdownEnv(cfg, envCfg); err != nil {
@@ -336,12 +366,50 @@ func applyContextEnabledEnv(cfg *Config, envCfg envConfig) error {
 	return nil
 }
 
+// applyContextColocatedEnv parses the ADR-0097 §4 co-location opt-in. It only
+// records the declaration; validateContextEnvironment decides whether the
+// profile may enable context with it.
+func applyContextColocatedEnv(cfg *Config, envCfg envConfig) error {
+	colocated, err := parseEnabledFlag(envCfg.ContextColocated, false)
+	if err != nil {
+		return fmt.Errorf("IBEX_CONTEXT_COLOCATED: %w", err)
+	}
+	cfg.ContextColocated = colocated
+	return nil
+}
+
 func applyContextEmbedMetadataEnv(cfg *Config, envCfg envConfig) error {
 	enabled, err := parseEnabledFlag(envCfg.ContextEmbedMetadata, false)
 	if err != nil {
 		return fmt.Errorf("IBEX_CONTEXT_EMBED_METADATA: %w", err)
 	}
 	cfg.ContextEmbedMetadata = enabled
+	return nil
+}
+
+// applyToolEgressEnv validates the egress mode. Allowlist mode without a list is a
+// configuration error rather than an implicit deny-all, because deny-all would look like a
+// working deployment that silently refuses every tool call.
+func applyToolEgressEnv(cfg *Config, envCfg envConfig) error {
+	switch mode := strings.ToLower(strings.TrimSpace(envCfg.ToolEgress)); mode {
+	case "", "off":
+		cfg.ToolEgress = "off"
+		return nil
+	case "allowlist":
+		cfg.ToolEgress = "allowlist"
+	default:
+		return fmt.Errorf("IBEX_TOOL_EGRESS: unsupported mode %q (want off or allowlist)", envCfg.ToolEgress)
+	}
+	names := make([]string, 0, 8)
+	for _, raw := range strings.Split(envCfg.ToolAllowlist, ",") {
+		if name := strings.TrimSpace(raw); name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return fmt.Errorf("IBEX_TOOL_EGRESS=allowlist requires a non-empty IBEX_TOOL_ALLOWLIST")
+	}
+	cfg.ToolAllowlist = names
 	return nil
 }
 

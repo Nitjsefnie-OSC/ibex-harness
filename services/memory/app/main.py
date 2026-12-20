@@ -12,22 +12,27 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from ibex_idempotency import PostgresIdempotencyLedger
 from redis.asyncio import Redis
-from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app import probes
 from app.auth.client import GRPCTokenValidator, TokenValidator
+from app.capability_login import assert_capability_login
 from app.clients.embedding import EmbeddingClient
+from app.clients.rerank import RerankClient, RerankClientConfig
 from app.config import Settings, get_settings
 from app.db import create_engine, create_session_factory
+from app.errors import unhandled_error_handler
 from app.feedback.service import MemoryFeedbackService
 from app.http_metrics import HTTPMetricsMiddleware
 from app.http_validation import request_validation_error_handler
+from app.ledger_scope import probe_scope, tenant_scope
 from app.pii.service import PiiService
 from app.probes import probe_router
 from app.read.hot_cache import MemoryHotCacheReader
+from app.read.lineage import MemoryLineageRepository
 from app.read.repository import MemoryReadRepository
 from app.routers.memories import router as memories_router
+from app.tracing import TracingMiddleware, configure_tracing, shutdown_tracing
 from app.vectorstore.pgvector_store import PgVectorStore
 from app.write.after_commit import AfterCommitHandler
 from app.write.cache import MemoryCacheWriter
@@ -52,7 +57,9 @@ class MemoryAppState:
     write_orchestrator: MemoryWriteOrchestrator | None = field(default=None, repr=False)
     read_repository: MemoryReadRepository | None = field(default=None, repr=False)
     hot_cache_reader: MemoryHotCacheReader | None = field(default=None, repr=False)
+    lineage_repository: MemoryLineageRepository | None = field(default=None, repr=False)
     embedding_client: EmbeddingClient | None = field(default=None, repr=False)
+    rerank_client: RerankClient | None = field(default=None, repr=False)
     pii: PiiService | None = field(default=None, repr=False)
     cache_writer: MemoryCacheWriter | None = field(default=None, repr=False)
     feedback_service: MemoryFeedbackService | None = field(default=None, repr=False)
@@ -96,33 +103,52 @@ def create_app(
     application.state.memory = state
     application.state.settings = cfg
     application.add_exception_handler(RequestValidationError, request_validation_error_handler)
+    application.add_exception_handler(Exception, unhandled_error_handler)
     application.include_router(probe_router)
     application.include_router(memories_router)
     application.add_middleware(HTTPMetricsMiddleware)
+    application.add_middleware(TracingMiddleware)
     return application
 
 
 @asynccontextmanager
-async def _memory_service_lifespan(
-    state: MemoryAppState,
-    cfg: Settings,
-    validator: TokenValidator | None,
-) -> AsyncGenerator[None, None]:
-    logger.info("memory service starting port=%s", cfg.port)
-    auth = validator or GRPCTokenValidator(
-        cfg.auth_grpc_addr,
-        timeout_seconds=cfg.auth_timeout_ms / 1000.0,
-    )
-    state.validator = auth
+async def _not_ready_lifespan(auth: TokenValidator) -> AsyncGenerator[None, None]:
+    """Yield the not-ready app, releasing the exporter and the gRPC channel on exit.
 
-    if not cfg.database_url:
-        state.ready = False
-        state.ready_error = "IBEX_MEMORY_DATABASE_URL not set"
-        logger.error("memory not ready: %s", state.ready_error)
+    The not-ready path never reaches ``_shutdown_memory``, so it flushes here; the
+    gRPC channel and the exporter must be released on every exit shape, including
+    a consumer exception thrown into this generator.
+    """
+    try:
         yield
-        await auth.aclose()
-        return
+    finally:
+        # ADR-0019 §8: flush the exporter before dependency teardown, and
+        # before anything that can raise — a close failure must not swallow
+        # the flush.
+        #
+        # The flush is nested so a raising exporter (timeout, collector
+        # down) cannot skip the close and leak the gRPC channel. If both
+        # fail, the close error propagates with the flush error chained as
+        # its __context__: the caller sees the later failure, and the
+        # flush fault stays in the traceback instead of being discarded.
+        try:
+            shutdown_tracing()
+        finally:
+            await auth.aclose()
 
+
+@dataclass(frozen=True, slots=True)
+class _CoreResources:
+    """The engine-backed resources every request path is built on."""
+
+    engine: AsyncEngine
+    session_factory: async_sessionmaker[AsyncSession]
+    store: PgVectorStore
+    pii: PiiService
+
+
+def _build_core_resources(cfg: Settings, state: MemoryAppState) -> _CoreResources:
+    """Build the engine, store, PII service, and the pinned idempotency ledger."""
     engine = create_engine(cfg)
     session_factory = create_session_factory(engine)
     store = PgVectorStore(session_factory, cfg)
@@ -131,29 +157,86 @@ async def _memory_service_lifespan(
     state.session_factory = session_factory
     state.store = store
     state.pii = pii
-    state.idempotency_ledger = PostgresIdempotencyLedger(session_factory)
+    state.idempotency_ledger = PostgresIdempotencyLedger(
+        session_factory,
+        session_scope=tenant_scope(session_factory),
+        # The probe must measure ibex_app, the identity the ledger writes as.
+        # ibex_runtime is NOINHERIT and holds no table grant itself, so an
+        # unpinned probe would report the ledger as not ready forever.
+        probe_scope=probe_scope(session_factory),
+    )
+    return _CoreResources(
+        engine=engine,
+        session_factory=session_factory,
+        store=store,
+        pii=pii,
+    )
 
+
+@asynccontextmanager
+async def _memory_service_lifespan(
+    state: MemoryAppState,
+    cfg: Settings,
+    validator: TokenValidator | None,
+) -> AsyncGenerator[None, None]:
+    """Yield either the not-ready app or a fully wired service, and tear down.
+
+    Missing database configuration takes the short path: the app answers 503 and
+    never builds an engine. Otherwise the engine, store, PII service, Redis,
+    embedding and rerank clients are constructed, readiness is refreshed, and
+    ``_shutdown_memory`` releases them on the way out.
+    """
+    logger.info("memory service starting port=%s", cfg.port)
+    configure_tracing(cfg.otel_endpoint)
+    auth = validator or GRPCTokenValidator(
+        cfg.auth_grpc_addr,
+        timeout_seconds=cfg.auth_timeout_ms / 1000.0,
+        ca_file=cfg.auth_grpc_ca_file,
+    )
+    state.validator = auth
+
+    if not cfg.database_url:
+        state.ready = False
+        state.ready_error = "IBEX_MEMORY_DATABASE_URL not set"
+        logger.error("memory not ready: %s", state.ready_error)
+        async with _not_ready_lifespan(auth):
+            yield
+        return
+
+    core = _build_core_resources(cfg, state)
     redis = _configure_redis(cfg, state)
     embedding_holder: dict[str, EmbeddingClient | None] = {"client": None}
     embed_callable = _build_embed(cfg, embedding_holder)
     state.embedding_client = embedding_holder.get("client")
+    state.rerank_client = _build_rerank(cfg)
     _configure_write_and_read_paths(
         _WriteReadBootstrap(
             state=state,
             cfg=cfg,
-            session_factory=session_factory,
-            store=store,
-            pii=pii,
+            session_factory=core.session_factory,
+            store=core.store,
+            pii=core.pii,
             redis=redis,
             embed_callable=embed_callable,
         )
     )
-    await _refresh_readiness(state, auth=auth, engine=engine)
+    await _refresh_readiness(state, auth=auth, engine=core.engine)
 
     try:
+        if state.ready:
+            # A wrong login starts silently and re-enables the RLS bypass the
+            # tenancy guarantee rests on, so it fails startup rather than the
+            # first request. Gated on readiness: an unreachable database stays
+            # a not-ready state, not a crash loop.
+            await assert_capability_login(core.engine)
         yield
     finally:
-        await _shutdown_memory(state, auth=auth, engine=engine, embedding_holder=embedding_holder)
+        await _shutdown_memory(
+            state,
+            auth=auth,
+            engine=core.engine,
+            embedding_holder=embedding_holder,
+        )
 
 
 def _configure_redis(cfg: Settings, state: MemoryAppState) -> _RedisResources:
@@ -190,9 +273,13 @@ def _configure_write_and_read_paths(bootstrap: _WriteReadBootstrap) -> None:
         bootstrap.session_factory,
         bootstrap.store,
         bootstrap.cfg,
+        rerank_client=bootstrap.state.rerank_client,
     )
     bootstrap.state.hot_cache_reader = MemoryHotCacheReader(
         bootstrap.redis.client,
+        bootstrap.session_factory,
+    )
+    bootstrap.state.lineage_repository = MemoryLineageRepository(
         bootstrap.session_factory,
     )
     bootstrap.state.feedback_service = MemoryFeedbackService(
@@ -210,7 +297,7 @@ async def _refresh_readiness(
     if not await auth.ready():
         state.ready = False
         state.ready_error = "auth gRPC not reachable"
-    elif not await _postgres_ready(engine):
+    elif not await probes.postgres_ready(engine):
         state.ready = False
         state.ready_error = "database not reachable"
     else:
@@ -226,9 +313,13 @@ async def _shutdown_memory(
     embedding_holder: dict[str, EmbeddingClient | None],
 ) -> None:
     state.ready = False
+    # ADR-0019 §8: flush the exporter before dependency teardown.
+    shutdown_tracing()
     client = embedding_holder.get("client")
     if client is not None:
         await client.aclose()
+    if state.rerank_client is not None:
+        await state.rerank_client.aclose()
     if state.redis is not None:
         await state.redis.aclose()
     await auth.aclose()
@@ -253,17 +344,44 @@ def _build_embed(
     return build_embedding_callable(client)
 
 
-async def _postgres_ready(engine: AsyncEngine) -> bool:
-    try:
-        async with engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-        return True
-    except (OSError, SQLAlchemyError) as exc:
+# TEI's default ``--max-client-batch-size``. The client splits at the configured
+# batch size, so anything above this only works if the operator raised the server
+# flag too; otherwise the server answers 413 and every search degrades silently.
+_TEI_DEFAULT_CLIENT_BATCH_SIZE = 32
+
+
+def _build_rerank(cfg: Settings) -> RerankClient | None:
+    """Reranking is opt-in, and only meaningful on the fused hybrid window."""
+    if not cfg.rerank_enabled:
+        return None
+    if not cfg.search_hybrid_enabled:
         logger.warning(
-            "postgres readiness check failed error_class=%s",
-            type(exc).__name__,
+            "IBEX_MEMORY_RERANK_ENABLED is set but hybrid retrieval is off; "
+            "reranking applies to the fused window only and will not run"
         )
-        return False
+        return None
+    # A request carries at most min(batch size, window cap) texts, so the window cap
+    # can keep a large batch size harmless.
+    largest_request = min(cfg.rerank_client_batch_size, cfg.rerank_max_candidates)
+    if largest_request > _TEI_DEFAULT_CLIENT_BATCH_SIZE:
+        logger.warning(
+            "reranking can send %d texts per request, above the TEI default "
+            "--max-client-batch-size=%d; a server left at its default answers 413 "
+            "and affected reranks degrade to the fused order",
+            largest_request,
+            _TEI_DEFAULT_CLIENT_BATCH_SIZE,
+        )
+    token = cfg.rerank_api_token.get_secret_value() if cfg.rerank_api_token else None
+    return RerankClient(
+        cfg.rerank_base_url,
+        token,
+        config=RerankClientConfig(
+            connect_timeout=cfg.rerank_connect_timeout_ms / 1000,
+            read_timeout=cfg.rerank_timeout_ms / 1000,
+            max_retries=cfg.rerank_max_retries,
+            client_batch_size=cfg.rerank_client_batch_size,
+        ),
+    )
 
 
 app = create_app()

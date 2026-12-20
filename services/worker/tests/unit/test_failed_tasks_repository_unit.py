@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.repositories.failed_tasks import FailedTaskRecord, _truncate_traceback, insert_failed_task
+from app.task_names import TASK_MAINTENANCE_RETENTION_SWEEP
 
 
 def test_truncate_traceback_short_circuit() -> None:
@@ -31,18 +32,19 @@ def _session_with_nested() -> MagicMock:
 
 @pytest.mark.asyncio
 async def test_insert_failed_task_executes_insert() -> None:
+    """The repository executes one insert inside the app pin."""
     session = _session_with_nested()
     result = MagicMock()
-    result.first.return_value = ("row-id",)
+    result.rowcount = 1
     session.execute = AsyncMock(return_value=result)
 
-    with patch("app.repositories.failed_tasks.session_as_service_account") as ctx:
+    with patch("app.repositories.failed_tasks.session_as_app") as ctx:
         ctx.return_value.__aenter__.return_value = session
         ctx.return_value.__aexit__.return_value = None
         inserted = await insert_failed_task(
             MagicMock(),
             FailedTaskRecord(
-                task_name="ibex.worker.maintenance.always_fail",
+                task_name=TASK_MAINTENANCE_RETENTION_SWEEP,
                 task_id="task-1",
                 args=[],
                 kwargs={},
@@ -61,12 +63,13 @@ async def test_insert_failed_task_executes_insert() -> None:
 
 @pytest.mark.asyncio
 async def test_insert_failed_task_duplicate_returns_false() -> None:
+    """A duplicate ``task_id`` reports false instead of raising."""
     session = _session_with_nested()
     result = MagicMock()
-    result.first.return_value = None
+    result.rowcount = 0
     session.execute = AsyncMock(return_value=result)
 
-    with patch("app.repositories.failed_tasks.session_as_service_account") as ctx:
+    with patch("app.repositories.failed_tasks.session_as_app") as ctx:
         ctx.return_value.__aenter__.return_value = session
         ctx.return_value.__aexit__.return_value = None
         inserted = await insert_failed_task(

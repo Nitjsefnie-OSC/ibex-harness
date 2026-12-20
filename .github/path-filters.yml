@@ -5,6 +5,11 @@ python:
   - 'services/**/app/**'
   - 'services/**/tests/**'
   - 'benchmarks/memory/pii/**'
+  - 'infra/scripts/release-manifest.py'
+  - 'infra/scripts/test_release_manifest.py'
+  - 'infra/release-manifest.schema.json'
+  - 'infra/scripts/release-manifest-test.in'
+  - 'infra/scripts/release-manifest-test-requirements.txt'
   - 'infra/scripts/verify_phase3_memory_e2e.sh'
   - 'infra/scripts/verify_phase3_memory_e2e_seed.py'
   - 'infra/scripts/memory-e2e-test-ci.sh'
@@ -23,7 +28,9 @@ python:
   - 'infra/scripts/idempotency-conformance-ci.sh'
   - 'infra/scripts/build-mcp-gateway-wheel.sh'
   - 'infra/scripts/build-mcp-runtime-wheel.sh'
+  - 'infra/scripts/build-mcp-tool-descriptors-wheel.sh'
   - 'infra/scripts/mcp-gateway-test-ci.sh'
+  - 'infra/scripts/mcp-tool-descriptors-test-ci.sh'
   - 'infra/scripts/mcp-operator-*.sh'
   - 'infra/tests/idempotency-conformance/**'
   - 'packages/apierror_py/**'
@@ -32,6 +39,16 @@ python:
   - 'packages/ibex_idempotency/**'
   - 'packages/mcp_gateway/**'
   - 'packages/mcp_runtime/**'
+  - 'packages/mcp_tool_descriptors/**'
+  # Same rule as the `go` filter, for the half of the class the python-gated jobs run:
+  # embedder-test-ci.sh, mcp-memory-test-ci.sh, worker-test-ci.sh,
+  # worker-integration-test-ci.sh, context-uv-sync.sh and every coverage-*.sh gate
+  # except coverage-api-gate.sh matched no filter, so editing one skipped the job that
+  # executes it. The per-script entries above stay because they record which gate each
+  # script drives; this rule is what makes the class safe, since dorny/paths-filter
+  # ignores `!` rules under the default predicate-quantifier, so an exclusion list is not
+  # available to narrow it.
+  - 'infra/scripts/**'
 go:
   - 'services/**'
   - 'packages/**'
@@ -42,9 +59,30 @@ go:
   - '.golangci.depguard.yml'
   - '.golangci.complexity.yml'
   - '.github/tools/**'
-web:
+  # The OpenAPI breaking gate diffs the snapshot against the PR base; it is driven by
+  # the `go` filter (api-breaking runs only when run_go is true), so a PR that edits the
+  # gate script itself must run the gate. Its siblings (api-test-ci.sh,
+  # api-integration-test-ci.sh, api-uv-sync.sh) are exercised by run_python and stay in
+  # the `python` filter above; api-breaking.sh is standalone, with no sourced helper.
+  - 'infra/scripts/api-breaking.sh'
+  # A script that drives a gate must trigger that gate. The jobs that execute a script
+  # from infra/scripts/ are gated on run_go (or run_go || run_python), so before this
+  # rule a PR editing go-test-gotestsum.sh, gocovmerge.py, coverage-gate.sh,
+  # ensure-origin-main.sh or context-uv-sync.sh matched no filter, left the area
+  # inactive, and the aggregate gate reported "Area inactive" instead of running the
+  # gate that was edited. One directory-wide rule closes that class: over-running the
+  # matrix for a changed gate is the correct failure mode, and it costs no more than the
+  # services/** edit that already sets the same flags. The `python` filter repeats the
+  # rule because the affected jobs split on run_go || run_python.
+  - 'infra/scripts/**'
+site:
   - 'site/**'
   - 'engineering/**'
+  # The site build copies these into /licenses, so a licence-only edit changes the deployed
+  # text. Without them run_site stayed false and visitors kept the previous licence until an
+  # unrelated change happened to trigger a deploy.
+  - 'LICENSE'
+  - 'NOTICE'
   - 'CHANGELOG.md'
   - 'package.json'
   - '.npmrc'
@@ -53,17 +91,70 @@ web:
   - 'turbo.json'
   - '.github/workflows/ci.yml'
   - '.github/workflows/site-deploy.yml'
-  - '.github/workflows/operator-deploy.yml'
   - '.github/actions/setup-pnpm-node/**'
-  - 'services/dashboard/**'
 console:
   - 'services/console/**'
+  # These are the root workspace-config files the console image build copies, and
+  # .npmrc (`node-linker=hoisted`) is part of the install contract: an .npmrc-only
+  # change must run the gate that resolves it. The image publishes, so the same
+  # four entries are its input contract in the docker filter below.
+  - '.npmrc'
+  - 'package.json'
+  - 'pnpm-lock.yaml'
+  - 'pnpm-workspace.yaml'
+  # `services/console/tests/surfaces.test.ts` reads the REST/gRPC/MCP registry and fails
+  # on a surface that names a contract the registry does not carry (R01). The registry
+  # lives under engineering/**, which matched only the `site` filter, so a registry-only
+  # edit skipped the very test that guards it. Running that one test inside repo-guards
+  # would need pnpm plus the full Console dependency tree on a job that has no Node
+  # toolchain; widening this filter costs one already-defined job and keeps the check
+  # with the package that owns it.
+  - 'engineering/architecture-v2/contracts/**'
+  # Every service Dockerfile copies the licence material into the image, so a change to it
+  # changes the image. Without these entries a licence-only PR built a different image while
+  # the filter that gates the build stayed cold -- the same defect class as the .dockerignore
+  # entry below.
+  - 'LICENSE'
+  - 'NOTICE'
+  - 'engineering/THIRD-PARTY-NOTICES.md'
+  - 'engineering/licenses/**'
+
 proto:
   - 'packages/proto/**'
 docker:
   - 'services/**/Dockerfile'
   - 'services/*/Dockerfile'
   - '.hadolint.yaml'
+  # The console image's root workspace-config COPY set. The `docker` filter is
+  # what sets run_docker, and docker-publish's resolve-tag only runs on a
+  # workflow_run when run_docker or run_go is true: without these entries an
+  # .npmrc-only merge left the publish skipped, so :latest kept the previous
+  # pnpm install layout (`node-linker=hoisted`) while the merged source used the
+  # new one.
+  - '.npmrc'
+  - 'package.json'
+  - 'pnpm-lock.yaml'
+  - 'pnpm-workspace.yaml'
+  # Every image in this repository builds from the repository root (`context: .` in
+  # docker-publish.yml, `../../..` in both Compose profiles), so the root
+  # .dockerignore decides which of the copied paths Docker is allowed to send. It
+  # matched no filter, so a PR editing only this file built a different image while
+  # run_docker stayed false. The `v1` and `compose` filters carry the same entry for
+  # the same reason.
+  - '.dockerignore'
+  # Every service Dockerfile copies the licence material into the image, so a change to it
+  # changes the image. Without these entries a licence-only PR built a different image while
+  # the filter that gates the build stayed cold -- the same defect class as the .dockerignore
+  # entry below.
+  - 'LICENSE'
+  - 'NOTICE'
+  - 'engineering/THIRD-PARTY-NOTICES.md'
+  - 'engineering/licenses/**'
+
+security:
+  # Rules and their fixtures must activate the scanner that consumes them.
+  - '.semgrep/**'
+
 workflows:
   - '.github/workflows/**'
   - '.github/actions/**'
@@ -71,12 +162,21 @@ workflows:
 deps:
   - 'go.mod'
   - 'go.sum'
+  # osv-scanner reads this ignore policy from the working directory, so osv-scan's
+  # result depends on it. It matched no filter, so a PR editing only the policy
+  # skipped the scan that enforces it. Note the cost: `deps` also sets full=true in
+  # detect-changes, so a policy-only edit runs the whole matrix.
+  - 'osv-scanner.toml'
   - 'pnpm-lock.yaml'
 benchmarks:
   - 'benchmarks/**'
   - 'site/public/benchmarks/**'
   - '.github/workflows/benchmark.yml'
   - '.github/workflows/memory-benchmark.yml'
+  # benchmark-gate installs this lock and runs the corpus transaction test, so a
+  # PR that edits the lock alone must still run the job that consumes it.
+  - '.github/requirements/bench-corpus-test.in'
+  - '.github/requirements/bench-corpus-test.txt'
   - 'services/auth/**'
   - 'services/proxy/**'
   - 'services/memory/**'
@@ -89,6 +189,9 @@ docs:
 compose:
   - 'infra/compose/**'
   - 'infra/monitoring/**'
+  # bundle-smoke runs `compose up -d --build` on five images whose build context is
+  # `../../..`, so the root .dockerignore is part of the bundle definition it proves.
+  - '.dockerignore'
   - 'infra/helm/observability/**'
   - 'infra/scripts/verify_phase25.sh'
   - 'infra/scripts/e2e_phase25.sh'
@@ -102,6 +205,69 @@ compose:
   - 'infra/scripts/phase35_e2e_safe_marker.py'
   - 'infra/scripts/mcp-conformance.sh'
   - 'infra/scripts/observability-*.sh'
+  # The bundle smoke is the only check that proves the supported profile migrates,
+  # seeds, starts, and serves a tenant-isolated memory. It is driven by run_compose, so
+  # a PR that edits the smoke script itself must run it instead of passing the gate with
+  # a skipped job. Its only sibling is test-bundle-smoke-url.sh, which repo-guards runs
+  # unconditionally and needs no filter entry.
+  - 'infra/scripts/bundle-smoke.sh'
+# W7.5: the v1-single-node supported profile smoke (`make v1-secrets`, `make v1-up`,
+# `make v1-smoke`). It builds thirteen images and starts twenty-plus containers, so
+# it must not run on a docs change — and it must run on anything that can change the
+# profile's definition. The list is deliberately the build inputs, not `run_compose`:
+# the profile compiles Go services, copies Python packages, embeds the migrations and
+# is driven by dev-tool.sh, none of which the `compose` filter covers.
+v1:
+  - 'infra/compose/v1-single-node/**'
+  # Every image the profile builds, from its service tree. This also carries the
+  # Dockerfiles, so a Dockerfile-only edit triggers the build that consumes it.
+  - 'services/**'
+  # Images copy packages/** (Go healthcheck, authclient, ibex_async_db,
+  # ibex_idempotency, apierror_py, proto) and compile from go.mod/go.sum.
+  - 'packages/**'
+  - 'go.mod'
+  - 'go.sum'
+  # The migrate one-shot embeds the migration set; a broken migration stops the start.
+  - 'infra/migrations/**'
+  # The thirteen profile images all build from `../../..`, so this file decides what
+  # each build context contains. Without it a .dockerignore-only PR left run_v1 false
+  # and the smoke that builds those images skipped.
+  - '.dockerignore'
+  # The target, the generators and the dotenv reader the smoke resolves org/agent/port with.
+  - 'Makefile'
+  - 'infra/scripts/dev-tool.sh'
+  - 'infra/scripts/gen-v1-secrets.sh'
+  - 'infra/scripts/gen-v1-tls.sh'
+  - 'infra/scripts/lib/dotenv.py'
+  # The profile mounts the generated pgBackRest stanza; the template is its contract.
+  - 'infra/backup/pgbackrest/**'
+  # The console image's frozen-install COPY set: `COPY package.json pnpm-lock.yaml
+  # pnpm-workspace.yaml .npmrc ./` plus `COPY site/package.json`. These are the files
+  # the install resolves, so an .npmrc-only change builds a different console image;
+  # `packages/proto/package.json` is inside packages/** above.
+  - '.npmrc'
+  - 'package.json'
+  - 'pnpm-lock.yaml'
+  - 'pnpm-workspace.yaml'
+  - 'site/package.json'
+  # The proxy image embeds the provider-capability manifest, and both the proxy and
+  # the api image copy the deprecation record; the api image also copies the REST
+  # route registry. Each is resolved at runtime, so editing one ships a different
+  # image. Deliberately the two contract files and not contracts/**: the rest of
+  # that directory (evidence, vectors, test matrix) is never copied, and
+  # infra/scripts/test-ci-tiering.sh fails if a Dockerfile starts copying a third.
+  - 'infra/provider-capabilities/**'
+  - 'engineering/architecture-v2/contracts/deprecations.json'
+  - 'engineering/architecture-v2/contracts/rest-route-registry.json'
+  # Every service Dockerfile copies the licence material into the image, so a change to it
+  # changes the image. Without these entries a licence-only PR built a different image while
+  # the filter that gates the build stayed cold -- the same defect class as the .dockerignore
+  # entry below.
+  - 'LICENSE'
+  - 'NOTICE'
+  - 'engineering/THIRD-PARTY-NOTICES.md'
+  - 'engineering/licenses/**'
+
 # Heavy Postgres PgVectorStore integration (memory-integration job).
 memory:
   - 'services/memory/**'

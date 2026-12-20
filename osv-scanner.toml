@@ -1,37 +1,109 @@
-# braces stack-exhaustion advisory (GHSA-vfj7-8cjw-p6xm): npm has no patched
-# release (OSV reports fixed version "--"). It is reachable only through
-# console development tooling (eslint-config-next and shadcn), not production
-# dependencies. Advisory-scoped ignore keeps other braces findings visible.
-# Revisit when the upstream dependency chain publishes a fix.
-[[IgnoredVulns]]
-id = "GHSA-vfj7-8cjw-p6xm"
-ignoreUntil = 2026-12-01
-reason = "No upstream fixed release; reachable only through console devDependencies eslint-config-next/shadcn; excluded from production audit."
+# OSV ignore policy: advisory-scoped, expiring, and limited to dependency
+# chains that are build-time or development-only and have no compatible fixed
+# release. A package that reaches the deployed artifact must not be ignored.
+#
+# Re-audited 2026-11-17 with osv-scanner 2.3.8 against this checkout's
+# pnpm-lock.yaml: every entry below still fires (`--format json` prints each one
+# as a filtered advisory), the withdrawn deepmerge entry was closed, and
+# ignoreUntil moved to 2027-03-01. `infra/scripts/check-osv-waivers.py` fails 21
+# days before that date so the next re-audit is planned, not a surprise; the
+# renewal is the documented edit in engineering/DEPENDENCIES.md §9.0.1a.
 
-# node-forge CSRF/intercept advisory (GHSA-86w9-cpqp-85rv): npm has no patched
-# release (OSV reports fixed version "--"; 1.4.0 is the latest publish). It is
-# reachable only through site development tooling (listhen, the Nuxt dev
-# proxy), not in the deployed .output/public static artifact. Revisit when
-# listhen ships a release that drops or patches node-forge.
-[[IgnoredVulns]]
-id = "GHSA-86w9-cpqp-85rv"
-ignoreUntil = 2026-12-01
-reason = "No upstream fixed release; node-forge@1.4.0 is the latest publish and is reachable only through the listhen dev-server dependency of the site, which is never deployed."
-
-# nitro-server advisory (GHSA-vjh5-4x84-xrqp): OSV lists no fixed release and
-# 4.6.2 is the latest @nuxt/nitro-server publish. Reachable only through site
-# development tooling; the deployment artifact is prerendered static output.
-# Revisit when the nitro-server advisory gains a fixed release.
-[[IgnoredVulns]]
-id = "GHSA-vjh5-4x84-xrqp"
-ignoreUntil = 2026-12-01
-reason = "No upstream fixed release; @nuxt/nitro-server@4.6.2 is the latest publish and is reachable only through site development tooling, not the deployed static output."
-
-# zod patch advisory (GHSA-mrhx-c7xc-m3w5): fixed only in zod 4.6.6, which the
-# shadcn CLI (console devDependency) cannot take because it targets zod v3.
-# The zod 4.x instance in the lockfile is already >=4.6.6, so the ignore only
-# silences the shadcn-carried 3.x copy in console development tooling.
+# zod patch advisory (GHSA-mrhx-c7xc-m3w5): fixed only in zod 4.6.6, which
+# @nuxt/content 3.16.2 (the Docus content layer for the static site) does not
+# accept yet. Build-time only; the deployed site is static HTML/JS.
 [[IgnoredVulns]]
 id = "GHSA-mrhx-c7xc-m3w5"
-ignoreUntil = 2026-12-01
-reason = "Fix exists only in zod 4.6.6+ (already installed for direct zod 4 consumers); the remaining 3.x instance is carried by the shadcn CLI devDependency and cannot take the major bump."
+ignoreUntil = 2027-03-01
+reason = "Fix exists only in zod 4.6.6+; @nuxt/content 3.16.2 for the static Docus site still resolves zod 3.25.76. Build-time only, no runtime exposure. Re-audit when @nuxt/content supports zod 4."
+
+# glob ReDoS advisory (GHSA-3g3m-2fjr-6pw4) is NOT ignored: `pnpm.overrides` in
+# the root package.json pins glob >=14.0.2, so the advisory no longer resolves.
+# If a future lockfile reintroduces glob <14, this gate must fail.
+
+# deepmerge prototype-pollution advisory (GHSA-gcqx-w48m-w2h4) is NOT ignored:
+# GitHub withdrew the advisory on 2026-11-16 (api.osv.dev reports
+# `withdrawn: 2026-11-16T18:55:38Z`), so osv-scanner no longer reports it and the
+# waiver was closed on 2026-11-17 rather than renewed. `deepmerge` still resolves
+# 4.3.1; if the advisory is ever re-published, the ignore must come back with a
+# new dated entry and a re-audited reason.
+
+
+# nuxt / nitro-server case-variant route-rule advisory (GHSA-vjh5-4x84-xrqp,
+# CVE-2026-114132). The 4.x line was fixed upstream in 4.6.2, and this lock now
+# resolves nuxt and @nuxt/nitro-server 4.6.4, so the code actually installed is
+# past the 4.x fix. OSV still reports the advisory because it also carries an
+# open-ended range (introduced >= 3.0.0, no `fixed` event) for the 3.x line,
+# which this repository does not use; osv-scanner therefore shows
+# "FIXED VERSION: --". Removing this filter makes the gate fail on 4.6.4, so it
+# is kept until OSV closes the 3.x range. The Console uses the Nitro
+# node-server preset, but no Console hostname, workload, or production
+# promotion is claimed (ADR-0088). Re-audit before any hosted rollout.
+[[IgnoredVulns]]
+id = "GHSA-vjh5-4x84-xrqp"
+ignoreUntil = 2027-03-01
+reason = "4.x fixed upstream in 4.6.2; this lock resolves 4.6.4. OSV still matches via its open-ended 3.x range (introduced >= 3.0.0, no fixed event), which this repository does not use. The Console is not hosted and claims no production deployment. Re-audit when OSV closes the 3.x range or before any hosted rollout."
+
+# nuxt / nitro-server encoded-slash route-rule advisory (GHSA-f3x9-2chm-73c8,
+# CVE-2026-128071). The 4.x line was fixed upstream in 4.6.4, and this lock
+# resolves nuxt and @nuxt/nitro-server 4.6.4, so the code actually installed is
+# past the 4.x fix. OSV still reports the advisory because it also carries an
+# open-ended range (introduced >= 3.0.0, no `fixed` event) for the 3.x line,
+# which this repository does not use; osv-scanner therefore shows an installed
+# 4.6.4 against "FIXED VERSION: 4.6.4". This package is not build-time-only and
+# does reach the Nitro server artifact, so the filter rests on the installed
+# version already containing the fix — not on the package being absent from the
+# deployment. Re-audit when OSV closes the 3.x range, if the lock ever resolves
+# below 4.6.4, or before any hosted rollout.
+[[IgnoredVulns]]
+id = "GHSA-f3x9-2chm-73c8"
+ignoreUntil = 2027-03-01
+reason = "4.x fixed upstream in 4.6.4; this lock resolves nuxt and @nuxt/nitro-server 4.6.4. OSV still matches via its open-ended 3.x range (introduced >= 3.0.0, no fixed event), which this repository does not use. Runtime package, but the installed code is past the fix, so no unfixed code ships. Re-audit when OSV closes the 3.x range, if the lock drops below 4.6.4, or before any hosted rollout."
+
+# nuxt unhandled server-render error advisory (GHSA-96x6-fvhx-49hg,
+# CVE-2026-128075). The 4.x line was fixed upstream in 4.6.4, and this lock
+# resolves nuxt 4.6.4, so the code actually installed is past the 4.x fix. OSV
+# still reports the advisory because it also carries an open-ended range
+# (introduced >= 3.0.0, no `fixed` event) for the 3.x line, which this
+# repository does not use; osv-scanner therefore shows an installed 4.6.4
+# against "FIXED VERSION: 4.6.4". This package is not build-time-only and does
+# reach the Nitro server artifact, so the filter rests on the installed version
+# already containing the fix — not on the package being absent from the
+# deployment. Re-audit when OSV closes the 3.x range, if the lock ever resolves
+# below 4.6.4, or before any hosted rollout.
+[[IgnoredVulns]]
+id = "GHSA-96x6-fvhx-49hg"
+ignoreUntil = 2027-03-01
+reason = "4.x fixed upstream in 4.6.4; this lock resolves nuxt 4.6.4. OSV still matches via its open-ended 3.x range (introduced >= 3.0.0, no fixed event), which this repository does not use. Runtime package, but the installed code is past the fix, so no unfixed code ships. Re-audit when OSV closes the 3.x range, if the lock drops below 4.6.4, or before any hosted rollout."
+
+# nuxt / nitro-server island-props path-collision advisory
+# (GHSA-hf59-9xwc-2g4p, CVE-2026-128076). The 4.x line was fixed upstream in
+# 4.6.4, and this lock resolves nuxt and @nuxt/nitro-server 4.6.4, so the code
+# actually installed is past the 4.x fix. OSV still reports the advisory
+# because it also carries an open-ended range (introduced >= 3.21.6, no `fixed`
+# event) for the 3.x line, which this repository does not use; osv-scanner
+# therefore shows an installed 4.6.4 against "FIXED VERSION: 4.6.4". This
+# package is not build-time-only and does reach the Nitro server artifact, so
+# the filter rests on the installed version already containing the fix — not on
+# the package being absent from the deployment. Re-audit when OSV closes the
+# 3.x range, if the lock ever resolves below 4.6.4, or before any hosted
+# rollout (ADR-0088).
+[[IgnoredVulns]]
+id = "GHSA-hf59-9xwc-2g4p"
+ignoreUntil = 2027-03-01
+reason = "4.x fixed upstream in 4.6.4; this lock resolves nuxt and @nuxt/nitro-server 4.6.4. OSV still matches via its open-ended 3.x range (introduced >= 3.21.6, no fixed event), which this repository does not use. Runtime package, but the installed code is past the fix, so no unfixed code ships. Re-audit when OSV closes the 3.x range, if the lock drops below 4.6.4, or before any hosted rollout."
+
+# vue-i18n prototype-pollution advisory (GHSA-mp7h-j8pr-w35w,
+# CVE-2026-144409). The 9.x line was fixed in 11.4.14 and this lock resolves
+# 11.4.22, so the installed code is past the fix. GitHub's authoritative ranges
+# are >=7.0.0,<9.0.0, >=9.0.0,<=11.4.13 and >=12.0.0-alpha.1,<=12.0.0-alpha.4,
+# so 11.4.22 is outside all three. OSV dropped the <9.0.0 bound, recording
+# introduced 7.0.0 with no end event, which then matches every version above it.
+# Re-audited 2026-12-06: the site never imports vue-i18n (`site/nuxt.config.ts`
+# has no i18n key) and a fresh `pnpm site:build` produced a site/.output/public
+# artifact with no vue-i18n, @intlify or isUnsafeLocale reference, so no
+# unfixed code ships. See engineering/DEPENDENCIES.md §9.0.1a.
+[[IgnoredVulns]]
+id = "GHSA-mp7h-j8pr-w35w"
+ignoreUntil = 2027-03-01
+reason = "vue-i18n 11.4.22 is past the 11.4.14 fix for the 9.x line, but OSV still matches via its open-ended 7.0.0 range with no fixed event; vue-i18n is never imported by the site and is absent from the deployed site/.output/public artifact."

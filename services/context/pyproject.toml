@@ -1,10 +1,11 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ibex-context"
 version = "0.1.0"
+license = "Apache-2.0"
 description = "IBEX Harness context assembly library (budget + retrieval + packer + formatter + gRPC — m3.5.C.1–C.6)"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -15,6 +16,7 @@ dependencies = [
   "redis>=5.0.0",
   "numpy>=2.0.0",
   "grpcio>=1.62.0",
+  "grpcio-health-checking>=1.62,<2",
   "protobuf>=7.36.2",
 ]
 
@@ -24,6 +26,11 @@ dev = [
   "pytest-asyncio>=0.24.0",
   "pytest-cov>=5.0.0",
   "ruff>=0.6.0",
+]
+# Stub generation only: pinned exactly so the Dockerfile generates the same
+# stubs from the lockfile instead of resolving grpcio-tools at build time.
+stubs = [
+  "grpcio-tools==1.83.1",
 ]
 
 [tool.setuptools.packages.find]

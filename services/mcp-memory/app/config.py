@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 from functools import lru_cache
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -16,6 +17,33 @@ TRANSPORT_HTTP = "streamable_http"
 TRANSPORT_STDIO = "stdio"
 _ALLOWED_TRANSPORTS = frozenset({TRANSPORT_HTTP, TRANSPORT_STDIO})
 _LOOPBACK_DNS = frozenset({"localhost"})
+_ALLOWED_ENVS = frozenset({"development", "staging", "production"})
+
+# An unset IBEX_ENV is a silent posture decision: `env` falls back to
+# development, which disables DNS-rebinding protection for the test hosts,
+# accepts loopback discovery URLs, and drops the AuthService CA requirement. The
+# fallback is kept (every local run and the whole unit suite start without the
+# variable, and a refusal would turn a documented default into an outage); what
+# was missing is the signal, so startup logs it once at WARNING.
+_ENV_FALLBACK_WARNING = (
+    "IBEX_ENV is not set; falling back to 'development'. This relaxes three "
+    "controls: DNS-rebinding protection is disabled (test hosts are accepted), "
+    "loopback discovery URLs are allowed, and no AuthService CA is required, so "
+    "the gRPC connection may be plaintext. Set IBEX_ENV=staging or production "
+    "for anything another host can reach."
+)
+
+
+# Every name a blank IBEX_ENV can arrive under: the field name through
+# ``populate_by_name``, and the two aliases. A blank value used to be coerced to
+# ``development`` by ``_check_env`` while still counting as explicit, so the
+# relaxed-posture warning never fired.
+_ENV_INPUT_KEYS = frozenset({"env", "IBEX_ENV", "IBEX_MCP_ENV"})
+
+
+def parse_name_list(raw: str) -> tuple[str, ...]:
+    """Split a comma-separated allow-list, dropping blanks and keeping order."""
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
 class Settings(BaseSettings):
@@ -42,6 +70,12 @@ class Settings(BaseSettings):
         default="127.0.0.1:9091",
         validation_alias=AliasChoices("IBEX_AUTH_GRPC_ADDR", "IBEX_MCP_AUTH_GRPC_ADDR"),
     )
+    auth_grpc_ca_file: str | None = Field(
+        default=None,
+        validation_alias="IBEX_AUTH_GRPC_CA_FILE",
+        description="CA bundle PEM used to verify AuthService gRPC TLS (ADR-0097 §4); "
+        "unset keeps the trust-gated plaintext dial",
+    )
     auth_timeout_ms: int = Field(default=50, ge=1, le=5000)
     clickhouse_url: str = Field(default="")
     audit_queue_size: int = Field(default=1024, ge=1, le=100_000)
@@ -62,10 +96,49 @@ class Settings(BaseSettings):
     )
     rate_limit_rpm: int = Field(default=120, ge=1, le=1_000_000)
     rate_limit_org_overrides: str = Field(default="")
+    # P1-14: with DNS-rebinding protection on and an empty allow-list the SDK
+    # rejects every request with 421. Outside development the profile needs an
+    # explicit list, so there is a supported way to run protected without
+    # opening the check. Entries are Host-header values: `mcp.example.com` for
+    # the default port, `mcp.example.com:8443` for an explicit one (the SDK also
+    # accepts a `host:*` wildcard-port form).
+    #
+    # The default stays empty outside development on purpose: an unconfigured
+    # protected deployment rejects every request, which is the fail-closed
+    # posture this service had before. It is undeployable by design until the
+    # operator lists a host, and that is recorded, not a bug.
+    allowed_hosts: str = Field(
+        default="",
+        validation_alias=AliasChoices("IBEX_MCP_ALLOWED_HOSTS", "IBEX_MCP_ALLOWED_HOSTS_CSV"),
+        description="Comma-separated Host allow-list for DNS-rebinding protection",
+    )
+    allowed_origins: str = Field(
+        default="",
+        validation_alias=AliasChoices("IBEX_MCP_ALLOWED_ORIGINS", "IBEX_MCP_ALLOWED_ORIGINS_CSV"),
+        description="Comma-separated Origin allow-list for DNS-rebinding protection",
+    )
 
     @property
     def rate_limit_org_override_map(self) -> dict[UUID, int]:
         return parse_org_rpm_overrides(self.rate_limit_org_overrides)
+
+    @property
+    def allowed_host_list(self) -> tuple[str, ...]:
+        return parse_name_list(self.allowed_hosts)
+
+    @property
+    def allowed_origin_list(self) -> tuple[str, ...]:
+        return parse_name_list(self.allowed_origins)
+
+    @property
+    def env_was_explicit(self) -> bool:
+        """True when IBEX_ENV was supplied rather than defaulted."""
+        return "env" in self.model_fields_set
+
+    def warn_if_env_defaulted(self, log: logging.Logger) -> None:
+        """Log the relaxed posture once when IBEX_ENV was not supplied."""
+        if not self.env_was_explicit:
+            log.warning(_ENV_FALLBACK_WARNING)
 
     @field_validator("transport")
     @classmethod
@@ -75,10 +148,30 @@ class Settings(BaseSettings):
             raise ValueError("IBEX_MCP_TRANSPORT must be streamable_http or stdio")
         return stripped
 
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_blank_env(cls, data: object) -> object:
+        """Treat a blank IBEX_ENV as unset, so the default and its warning apply."""
+        if not isinstance(data, dict):
+            return data
+        blank = {
+            key
+            for key in _ENV_INPUT_KEYS
+            if isinstance(data.get(key), str) and not data[key].strip()
+        }
+        if not blank:
+            return data
+        return {key: value for key, value in data.items() if key not in blank}
+
     @field_validator("env")
     @classmethod
     def _check_env(cls, value: str) -> str:
-        return value.strip().lower() or "development"
+        normalized = value.strip().lower() or "development"
+        if normalized not in _ALLOWED_ENVS:
+            raise ValueError(
+                "IBEX_ENV (or IBEX_MCP_ENV) must be development, staging, or production"
+            )
+        return normalized
 
     @field_validator("rate_limit_org_overrides")
     @classmethod
@@ -89,8 +182,8 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _check_discovery_urls(self) -> Settings:
         """Production must advertise non-loopback HTTPS discovery URLs."""
-        if self.env in {"staging", "production"} and not self.redis_url.strip():
-            raise ValueError("IBEX_MCP_REDIS_URL is required in protected profiles")
+        self._check_protected_dependencies()
+        self._reject_development_on_external_bind()
         if self.env != "production":
             return self
         self._require_public_https("IBEX_MCP_RESOURCE_URL", self.resource_url)
@@ -99,6 +192,11 @@ class Settings(BaseSettings):
         if self.memory_http_url.strip():
             self._require_public_https("IBEX_MEMORY_HTTP_URL", self.memory_http_url)
         return self
+
+    def _check_protected_dependencies(self) -> None:
+        if self.env in {"staging", "production"} and not self.redis_url.strip():
+            raise ValueError("IBEX_MCP_REDIS_URL is required in protected profiles")
+        _require_auth_ca_outside_development(self.env, self.auth_grpc_ca_file)
 
     @staticmethod
     def _require_public_https(name: str, value: str) -> None:
@@ -109,6 +207,26 @@ class Settings(BaseSettings):
         if not host or _is_loopback_host(host):
             raise ValueError(f"{name} must not use a loopback host in production")
 
+    def _reject_development_on_external_bind(self) -> None:
+        """Refuse a development posture on a bind another host can reach (S11).
+
+        The default IBEX_ENV keeps local runs and the unit suite working, but the
+        HTTP bind is the one setting that decides whether the relaxed controls
+        are reachable from off-host: test hosts, loopback discovery URLs and an
+        unverified AuthService channel. Loopback stays allowed in development;
+        anything else must name a protected profile.
+        """
+        if self.transport != TRANSPORT_HTTP or self.env != "development":
+            return
+        if _is_loopback_host(self.host):
+            return
+        raise ValueError(
+            f"IBEX_MCP_HOST={self.host!r} is reachable beyond loopback, so "
+            "streamable HTTP cannot run with IBEX_ENV=development; set "
+            "IBEX_ENV=staging or production (with IBEX_MCP_REDIS_URL and "
+            "IBEX_AUTH_GRPC_CA_FILE), or bind 127.0.0.1, ::1 or localhost"
+        )
+
     def validate_transport_policy(self) -> None:
         """Refuse stdio unless explicitly enabled and not production."""
         if self.transport != TRANSPORT_STDIO:
@@ -117,6 +235,17 @@ class Settings(BaseSettings):
             raise ValueError("stdio MCP transport is forbidden when IBEX_ENV=production")
         if not self.allow_stdio:
             raise ValueError("stdio MCP transport requires IBEX_MCP_ALLOW_STDIO=true")
+
+
+def _require_auth_ca_outside_development(environment: str, ca_file: str | None) -> None:
+    """Outside development the AuthService CA is mandatory (ADR-0097 §4)."""
+    if environment == "development":
+        return
+    if not (ca_file or "").strip():
+        raise ValueError(
+            "IBEX_AUTH_GRPC_CA_FILE is required outside development; "
+            "plaintext AuthService connections are not allowed"
+        )
 
 
 def _is_loopback_host(host: str) -> bool:

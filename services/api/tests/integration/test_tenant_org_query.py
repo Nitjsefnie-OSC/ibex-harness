@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.db import create_engine, create_session_factory, session_with_org
+from tests.integration.conftest import require_dsn
 
 pytestmark = pytest.mark.integration
 
@@ -18,16 +18,9 @@ _ORG_SELECT = "SELECT id FROM ibex_core.organizations WHERE id = CAST(:org_id AS
 _ORG_DELETE = "DELETE FROM ibex_core.organizations WHERE id = CAST(:id AS uuid)"
 
 
-def _require_dsn() -> str:
-    dsn = os.environ.get("IBEX_API_DATABASE_URL") or os.environ.get("IBEX_MEMORY_DATABASE_URL")
-    if not dsn:
-        pytest.skip("IBEX_API_DATABASE_URL not set")
-    return dsn
-
-
 @pytest.fixture
 async def session_factory() -> async_sessionmaker[AsyncSession]:
-    settings = Settings(database_url=_require_dsn())
+    settings = Settings(database_url=require_dsn())
     engine = create_engine(settings)
     factory = create_session_factory(engine)
     try:
@@ -43,7 +36,6 @@ async def _insert_org(
     slug: str,
 ) -> None:
     async with factory() as admin, admin.begin():
-        await admin.execute(text("SELECT set_config('app.is_service_account', 'true', true)"))
         await admin.execute(
             text(
                 "INSERT INTO ibex_core.organizations (id, name, slug) "
@@ -55,7 +47,6 @@ async def _insert_org(
 
 async def _delete_orgs(factory: async_sessionmaker[AsyncSession], *org_ids: UUID) -> None:
     async with factory() as admin, admin.begin():
-        await admin.execute(text("SELECT set_config('app.is_service_account', 'true', true)"))
         for org_id in org_ids:
             await admin.execute(text(_ORG_DELETE), {"id": str(org_id)})
 

@@ -8,10 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
-from ibex_idempotency import ClaimToken
+from ibex_idempotency import ClaimToken, LedgerValidationError
 from sqlalchemy.exc import IntegrityError
 
-from app.routers.memory_write_support import IdempotencyHandle
+from app.routers.memory_write_idempotency import IdempotencyHandle
 from app.write.models import MemoryRow
 
 
@@ -121,6 +121,17 @@ class LabelViolationOpts:
     message: str = 'duplicate key value violates unique constraint "memory_labels_pkey"'
 
 
+@dataclass(frozen=True, slots=True)
+class AgentFkViolationOpts:
+    sqlstate: str | None = "23503"
+    pgcode: str | None = None
+    constraint_name: str = "memories_agent_org_fk"
+    message: str = (
+        'insert or update on table "memories" violates foreign key constraint '
+        '"memories_agent_org_fk"'
+    )
+
+
 def mock_session_returning_row(row: SimpleNamespace) -> AsyncMock:
     session = AsyncMock()
     result = MagicMock()
@@ -129,19 +140,37 @@ def mock_session_returning_row(row: SimpleNamespace) -> AsyncMock:
     return session
 
 
+def _integrity_error(
+    *,
+    message: str,
+    sqlstate: str | None = None,
+    pgcode: str | None = None,
+    constraint_name: str = "",
+) -> IntegrityError:
+    """Build an IntegrityError whose ``orig`` carries driver-style attributes."""
+    exc = IntegrityError("insert", {}, Exception("dup"))
+    orig = MagicMock()
+    orig.sqlstate = sqlstate
+    orig.pgcode = pgcode
+    orig.constraint_name = constraint_name
+    orig.diag = None
+    orig.detail = ""
+    orig.__str__ = lambda self: message
+    exc.orig = orig
+    return exc
+
+
 def hash_violation_integrity_error(
     opts: HashViolationOpts | None = None,
 ) -> IntegrityError:
     cfg = opts or HashViolationOpts()
-    exc = IntegrityError("insert", {}, Exception("dup"))
-    orig = MagicMock()
-    orig.sqlstate = cfg.sqlstate
-    orig.pgcode = cfg.pgcode
-    orig.constraint_name = cfg.constraint_name
-    orig.diag = None
-    orig.detail = cfg.detail
-    orig.__str__ = lambda self: cfg.message
-    exc.orig = orig
+    exc = _integrity_error(
+        message=cfg.message,
+        sqlstate=cfg.sqlstate,
+        pgcode=cfg.pgcode,
+        constraint_name=cfg.constraint_name,
+    )
+    exc.orig.detail = cfg.detail
     return exc
 
 
@@ -149,9 +178,46 @@ def label_violation_integrity_error(
     opts: LabelViolationOpts | None = None,
 ) -> IntegrityError:
     cfg = opts or LabelViolationOpts()
-    exc = IntegrityError("insert", {}, Exception("dup"))
-    orig = MagicMock()
-    orig.constraint_name = cfg.constraint_name
-    orig.__str__ = lambda self: cfg.message
-    exc.orig = orig
-    return exc
+    return _integrity_error(message=cfg.message, constraint_name=cfg.constraint_name)
+
+
+def agent_fk_violation_integrity_error(
+    opts: AgentFkViolationOpts | None = None,
+) -> IntegrityError:
+    """IntegrityError shaped like a memories -> agents composite-FK violation."""
+    cfg = opts or AgentFkViolationOpts()
+    return _integrity_error(
+        message=cfg.message,
+        sqlstate=cfg.sqlstate,
+        pgcode=cfg.pgcode,
+        constraint_name=cfg.constraint_name,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerFkViolationOpts:
+    sqlstate: str | None = "23503"
+    constraint_name: str = "idempotency_ledger_agent_id_fkey"
+    message: str = (
+        'insert or update on table "idempotency_ledger" violates foreign key constraint '
+        '"idempotency_ledger_agent_id_fkey"'
+    )
+
+
+def ledger_validation_error(
+    opts: LedgerFkViolationOpts | None = None,
+) -> LedgerValidationError:
+    """LedgerValidationError shaped like the ledger's own claim rejection.
+
+    ``PostgresIdempotencyLedger.claim`` raises it ``from`` the driver's
+    IntegrityError, so the cause is what carries the constraint name that tells
+    a missing agent apart from a missing organization.
+    """
+    cfg = opts or LedgerFkViolationOpts()
+    error = LedgerValidationError("idempotency ledger claim references unknown rows")
+    error.__cause__ = _integrity_error(
+        message=cfg.message,
+        sqlstate=cfg.sqlstate,
+        constraint_name=cfg.constraint_name,
+    )
+    return error

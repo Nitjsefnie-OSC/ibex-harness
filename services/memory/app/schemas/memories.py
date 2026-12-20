@@ -104,6 +104,9 @@ class QuarantineMemoryData(BaseModel):
     status: Literal["quarantined"]
     lifecycle_revision: int = 1
     pii_detected: bool = True
+    #: ``pii_low_confidence`` or ``prompt_injection_heuristic``; derived from the
+    #: persisted row, never stored as a column.
+    quarantine_reason: str | None = None
 
 
 class QuarantineMemoryResponse(BaseModel):
@@ -121,5 +124,62 @@ class ForgetMemoryData(BaseModel):
     tombstoned: Literal[True] = True
 
 
+ErasureStoreState = Literal["pending", "verified", "failed", "not_applicable"]
+ErasureJobState = Literal["pending", "partial", "complete", "failed"]
+
+
+class ErasureStores(BaseModel):
+    """Per-store erasure proof for the revision this response describes.
+
+    ``not_applicable`` means the memory had no copy recorded in that store — it
+    is never a substitute for ``verified``, and never a report of an unreachable
+    store.
+
+    ClickHouse is deliberately absent. The per-memory consumer can only prove a
+    store whose copies are recorded in ``memory_artifact_refs``, and nothing
+    records a per-memory ClickHouse locator, so an absent ref there means "not
+    checked", not "no copy". Reporting a store this response cannot speak for
+    would either over-claim (``not_applicable``/``verified``) or read as work
+    still queued (``pending``) that will never happen. ClickHouse evidence is
+    erased by the org-deletion saga, which proves absence org-wide.
+
+    ``cache`` and ``cache_hot`` are the two Redis structures that can hold a
+    memory after a write. They are separate because their purge verbs differ: the
+    object entry is deleted, the hot sorted set loses one member. A ``failed``
+    cache receipt is outstanding work the worker sweep retries, not a report of a
+    completed forget.
+
+    A ``verified`` receipt proves the addresses its proof covered, not the whole
+    store. When the response's job ``state`` is ``failed``, no store is reported
+    ``verified``: the consumer keeps an earlier ``verified`` receipt rather than
+    downgrade a proof over an outage, and this field stops presenting it as the
+    store's current state. The downgrade is deliberately coarse, so while
+    ``state`` is ``failed`` this map is a **lower bound**: a store reported
+    ``failed`` may in fact be proven for every address this revision records.
+    ``state`` is the only authority on whether the erasure settled.
+    """
+
+    objectstore: ErasureStoreState = "pending"
+    session_event: ErasureStoreState = "pending"
+    cache: ErasureStoreState = "pending"
+    cache_hot: ErasureStoreState = "pending"
+
+
+
+class ErasureStatus(BaseModel):
+    """Whether the memory's copies outside PostgreSQL are proven gone.
+
+    ``pending`` is the honest answer while the consumer has not run yet, which is
+    the normal state immediately after a forget. ``failed`` is terminal: at least
+    one store did not confirm erasure before the deadline, so ``state`` is the
+    only authority on whether the erasure settled; ``stores.*`` is a lower bound
+    while it is ``failed`` — see :class:`ErasureStores`.
+    """
+
+    state: ErasureJobState = "pending"
+    stores: ErasureStores = Field(default_factory=ErasureStores)
+
+
 class ForgetMemoryResponse(BaseModel):
     data: ForgetMemoryData
+    erasure: ErasureStatus = Field(default_factory=ErasureStatus)

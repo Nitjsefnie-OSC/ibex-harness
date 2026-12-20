@@ -267,7 +267,7 @@ session/directive (see `.github/workflows/integration-race.yml`).
 - token hashing bugs
 - timing leaks (non-constant comparisons)
 - revocation not propagating
-- key rotation breaking tokens
+- key rotation / signing-key mismatch breaking tokens
 
 **Unit tests must cover:**
 
@@ -280,10 +280,11 @@ session/directive (see `.github/workflows/integration-race.yml`).
 - JWT:
   - signed token verifies with public key
   - expired token rejected
-  - key rotation:
-    - current key signs
-    - verifier accepts current + previous during grace period
-    - old key rejected after sunset
+  - single-active-key rotation contract:
+    - current signing key issues and verifies tokens; Auth verifies only its single active public key
+    - token with mismatched `kid` is rejected
+    - API-local verifier accepts a token verified by any key in a concatenated public-key PEM when `kid` matches `JWT_KEY_ID` (`services/api/tests/unit/test_session_stub_rs256.py::test_verify_rs256_ok_and_multi_key_rotation`); this is not a supported previous-key grace window, and operators replace the PEM with the single new key rather than appending old keys
+    - rotation is a coordinated recreation of holder containers with updated configuration; tests do not expect a supported previous-key grace window
 
 **Integration tests must cover:**
 
@@ -520,14 +521,15 @@ CI: required `security-integration` job (M1.5.1 SEC matrix in `proxy_security_se
 
 ---
 
-### 6.7 Console (Next.js) — UX + Error Discipline
+### 6.7 Console (Nuxt 4 + Nitro) — UX + Error Discipline
 
 **Primary risks:**
 
-- server/client boundary violations (App Router)
+- server/client boundary violations (SSR and hydration)
 - missing loading/empty/error states
 - token handling mistakes (XSS/CSRF)
 - incorrect caching and stale data
+- a live surface silently falling back to fixture data
 
 **Unit/component tests must cover:**
 
@@ -537,14 +539,14 @@ CI: required `security-integration` job (M1.5.1 SEC matrix in `proxy_security_se
   - error state
   - success state
 - critical components: memory list, session replay, directive diff view
+- surface status parity and the preview fixture policy (`pnpm --filter @ibex/console check:surfaces`)
 
 **E2E tests must cover (Playwright):**
 
-- login flow (including refresh)
-- view an agent
-- view sessions
-- inspect “why did agent do that?” trace view
-- memory search in UI
+- fail-closed live reads and legacy redirects
+- every preview surface renders a persistent `Illustrative preview` banner
+- mobile navigation, keyboard navigation, and WCAG 2.2 AA checks
+- required once the owning contract lands: login and refresh, agent detail, session replay, memory search in the UI
 
 ---
 
@@ -742,6 +744,8 @@ store paths — prefer `//go:build integration` with real Postgres (see §4 Go /
 - E2E tests (Playwright)
 - load tests (k6) (nightly or weekly)
 
+**Implemented split (2026-11-01):** Stage A/B run on PRs, path-filtered by area. Stage C runs on every push to `main` and nightly at 03:00 UTC through `.github/workflows/ci.yml`; `go-fuzz`, `e2e-smoke-p3-memory`, `e2e-smoke-p35`, `verify-phase25`, `memory-security-integration`, `security-integration-p35`, `worker-integration`, `relay-integration`, `mcp-operator-integration`, and `idempotency-conformance` are main/schedule-only. `ci-gate-nightly` aggregates them. A PR can run the full matrix with **Actions → CI → Run workflow** and `force_full=true`.
+
 ---
 
 ## 15) Test Checklist Per Feature (Definition of Done)
@@ -762,18 +766,19 @@ This testing strategy is the enforcement mechanism that makes IBEX Harness safe 
 
 ## 16) IBEX Console assurance gates
 
-`services/console` is the only canonical operator product. `services/console (canonical; services/dashboard is compatibility-only)` tests remain compatibility-shell tests and do not satisfy console product evidence. The console package is not present in the baseline, so the commands below are the required command interface for that package, not a claim that they currently run:
+`services/console` is the only canonical operator product. The commands below exist in `services/console/package.json`:
 
 ```bash
 pnpm --filter console lint
 pnpm --filter console typecheck
 pnpm --filter console test
-pnpm --filter console test:contract
-pnpm --filter console test:a11y
-pnpm --filter console test:visual
-pnpm --filter console test:e2e:smoke
+pnpm --filter console test:e2e
+pnpm --filter console test:e2e:live
+pnpm --filter console check:surfaces
 pnpm --filter console build
 ```
+
+`test:contract`, `test:a11y`, `test:visual`, and `test:e2e:smoke` are planned gates; they have no package script yet and must not be presented as runnable.
 
 The gates must cover four roles across at least two tenants: login, refresh, revocation and re-authentication; organization switching and server-derived scope; context/overview/platform-health reads; query persistence; permission/step-up states; CSRF/CORS/cookie behavior; and cross-tenant negative cases. Contract checks snapshot OpenAPI, verify generated-client freshness, validate runtime DTOs and SSE envelopes, and exercise cursor/filter semantics without claiming routes that are not mounted.
 
@@ -783,9 +788,9 @@ Browser and quality gates must include keyboard and screen-reader-visible status
 
 Track P, D, and E use an evidence-producing definition of done. Every operator milestone must identify its API/schema contract, tenant and permission matrix, golden fixture, loading/empty/error/partial states, accessibility checks, performance budget, failure behavior, rollback, and report artifact.
 
-### Required dashboard environment
+### Required Console environment
 
-The dashboard suite must run against the chosen server-capable operator topology or a separately deployed SPA/API/SSE origin. A static documentation-site smoke test is not dashboard E2E evidence. CI installs pinned Playwright browsers and provisions deterministic API, Postgres, Redis, ClickHouse, object-storage, and identity fixtures. Do not use contract doubles for PostgreSQL RLS, Redis Lua rate limiting, pgvector queries, or token-revocation propagation; limit doubles to dependencies whose production semantics are not under test (deterministic unit behavior and bounded external-failure scenarios only).
+The Console suite must run against the chosen server-capable operator topology or a separately deployed BFF/API/SSE origin. A static documentation-site smoke test is not Console E2E evidence. CI installs pinned Playwright browsers and provisions deterministic API, Postgres, Redis, ClickHouse, object-storage, and identity fixtures. Do not use contract doubles for PostgreSQL RLS, Redis Lua rate limiting, pgvector queries, or token-revocation propagation; limit doubles to dependencies whose production semantics are not under test (deterministic unit behavior and bounded external-failure scenarios only).
 
 ### Required journey matrix
 

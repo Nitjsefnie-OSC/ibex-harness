@@ -1,10 +1,11 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ibex-api"
 version = "0.1.0"
+license = "Apache-2.0"
 description = "IBEX Harness management API server skeleton (m4.A.1)"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -59,6 +60,12 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.ruff.lint.per-file-ignores]
+# A readiness probe must fail closed on any exception and must never return 500,
+# so the broad `except Exception` in the probe module is deliberate. The handler
+# says why in place; BLE001 is disabled for this module only, never repository-wide.
+"app/probes.py" = ["BLE001"]
 
 [tool.coverage.run]
 source = ["app"]

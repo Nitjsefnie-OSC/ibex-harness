@@ -1,20 +1,22 @@
 # IBEX Harness - API Documentation
 
 > **Architecture v2 notice (2026-10-03):** The canonical target architecture, status vocabulary, authority matrix, contract registry, failure semantics, memory lifecycle, evidence model, and implementation gates live in [`engineering/architecture-v2/README.md`](architecture-v2/README.md). This document remains useful for its detailed subject matter, but any conflicting topology, status, SLO, fallback, or production-readiness claim is superseded by architecture-v2 until reconciled through an ADR.
-> **Status boundary:** This page contains a mixture of verified Phase 1 service APIs and historical/specification reference material. Do not treat an endpoint section as proof that a route is mounted. The canonical authenticated UI is `services/console`; `site/` is public documentation; `services/dashboard/` is a temporary compatibility shell.
+> **Status boundary:** This page contains a mixture of verified Phase 1 service APIs and historical/specification reference material. Do not treat an endpoint section as proof that a route is mounted. The canonical authenticated UI is `services/console`; `site/` is public documentation.
 
 ## Implementation status and ownership
 
 | Surface | Status | Rule |
 |---|---|---|
 | Auth gRPC (`ValidateToken`, `ValidateAgent`, `CreateToken`, `RevokeToken`, `ListTokens`) | **Implemented** in the documented Phase 1 baseline | Auth service owns authentication and revocation. |
-| Proxy HTTP auth probes, health/readiness/metrics, and chat stub | **Implemented** only where verified by the Phase 1 service tests; the chat stub returns `501` | Do not infer operator product APIs from proxy routes. |
+| Proxy HTTP auth probes, health/readiness/metrics, and chat completions | **Implemented locally**; chat forwards to a registered provider and returns `501` `PROVIDER_NOT_CONFIGURED` only when no provider matches the model | Do not infer operator product APIs from proxy routes. |
+| Proxy HTTP Responses (`POST /v1/responses`) | **Mounted locally; provisional**; non-streaming only, and only with a registered Responses-capable provider, a current verified capability-manifest entry, provider credentials, and the usage writer configured by `CLICKHOUSE_DSN` | The default mock provider does not satisfy this route. Missing credential or usage dependencies return `503 SERVICE_DEGRADED`; provider failure returns `502`. |
 | API service operator/session/CSRF/CORS/SSE foundations | **Mounted-but-provisional** | D1 context and Overview reads enforce the metadata-read permission and RLS-bound session scope. Verify canonical secure-cookie/origin policy, real AuthService-backed sessions, and staging evidence before production use. |
 | D1 context and Overview reads | **Mounted; local contract and RLS integration-tested** | `GET /v1/operator/context` and `GET /v1/operator/overview` are documented below and included in the OpenAPI snapshot. This does not certify the full staged operator topology or milestone. |
 | Platform-health and operator-events D1 composition | **Mounted-but-provisional** | Health/SSE path and rendering checks exist locally; hosted health freshness, SSE buffering/reconnect/drain, and operator-origin evidence remain release gates. |
 | D2 metadata trace list/detail | **Mounted-but-provisional** | `GET /v1/operator/traces` and `GET /v1/operator/traces/{trace_id}` are read-only, tenant-scoped, no-store metadata routes. Full provenance panels, content, score explanations, replay, and actions remain planned and unaccepted. |
+| Operator agent summary/detail | **Mounted; local contract and RLS integration-tested** | `GET /v1/operator/agents` and `GET /v1/operator/agents/{agent_id}` are read-only, tenant-scoped projections of the management agent record. They exclude `org_id`, `config`, and `metadata`; mutations remain management-plane. |
 | Memory service create/search/forget routes | **Mounted but provisional for GAP-007 lifecycle** | Runtime route and local tests exist; migration, PostgreSQL/RLS integration evidence, review, and contract acceptance remain open. See provisional forget endpoint below. |
-| Sessions, agents, directives, analytics, incidents, actions, billing UI reads | **Specified-not-implemented unless an implementation record says otherwise** | The reference sections below are schemas/design guidance, not route evidence. |
+| Directive mutation/CRUD, session mutation/CRUD, analytics, incidents, actions, billing UI writes | **Specified-not-implemented unless an implementation record says otherwise** | The reference sections below are schemas/design guidance, not route evidence. The mounted directive routes are metadata-only reads listed below; `GET /v1/operator/sessions` and `GET /v1/operator/sessions/{session_id}` are mounted metadata reads, not session management. |
 | Provider, webhook, export, deletion, replay, and advanced governance surfaces | **Deferred or separately gated** | Require explicit owner, permission, audit, redaction, and rollback evidence. |
 
 ### Contract ownership and validation
@@ -32,9 +34,22 @@ The current D2 slice exposes only metadata from the canonical evidence read mode
 
 Both routes require an AuthService-backed operator session outside development, `OPERATOR_METADATA_READ`, an organization-bound database transaction, and `Cache-Control: no-store`. The response source is `postgres.evidence_runs`; `source_watermark` is currently `not_provided`, retention is `unknown`, and unavailable spans, candidates, score explanation, directives, tools, and content are explicit rather than fabricated. The contract is maintained by `services/api/openapi.snapshot.json`, `services/api/scripts/route_inventory.json`, and the Console runtime schemas. Local route/contract evidence is not hosted deployment or milestone acceptance evidence; see ADR-0082 and issue #905.
 
+### Operator directive metadata reads (mounted, metadata-only)
+
+The Management API also mounts these tenant-scoped, no-store operator reads:
+
+| Method | Path | Boundary |
+| --- | --- | --- |
+| `GET` | `/v1/operator/directives` | Metadata-only directive summaries, active pointer, version counts, and usage-window facts. |
+| `GET` | `/v1/operator/directives/{directive_id}` | Metadata-only detail with version timeline and usage facts; directive instruction content is omitted. |
+
+These are mounted read contracts, not directive management. Directive mutation/CRUD, including creating, editing,
+promoting, revoking, or deleting directives and versions, remains unimplemented. The reference `POST` and other
+directive sections later in this document are specification material and must not be read as mounted routes.
+
 ### Operator contract boundary
 
-The first operator slice is limited to server-owned context, overview, platform health, and operator events. Exact deployed paths, hostnames, origins, and workflows are intentionally not asserted here until verified. Personalized RSC, BFF, export, and SSE responses default to request-time `no-store`; any cache exception requires an explicit tenant-safe key design and two-role/two-tenant cache tests. Cookie-authenticated mutations require CSRF protection; cross-origin deployments require exact credentialed CORS allowlists and Origin/Referer validation.
+The first operator slice is limited to server-owned context, overview, platform health, operator events, and a read-only agent projection. Exact deployed paths, hostnames, origins, and workflows are intentionally not asserted here until verified. Personalized RSC, BFF, export, and SSE responses default to request-time `no-store`; any cache exception requires an explicit tenant-safe key design and two-role/two-tenant cache tests. Cookie-authenticated mutations require CSRF protection; cross-origin deployments require exact credentialed CORS allowlists and Origin/Referer validation.
 
 ### Security and hostile content
 
@@ -42,10 +57,10 @@ Every operator request, stream, export, deletion, replay, and asynchronous job d
 
 ---
 
-> **Operator platform contract:** The historical Phase 4 dashboard work is gated by Track P. The current D2 slice mounts only a versioned metadata trace list/detail read; the planned operator UI consumes generated, versioned contracts for identity, tenant scope, query state, trace/span/event evidence, SSE envelopes, privacy state, usage/cost facts, incidents, and operator actions. A permission constant or database table is not an API implementation.
-> **Phase 1 implemented surface (2026-06):** Auth gRPC (`ValidateToken`, `ValidateAgent`, `CreateToken`, `RevokeToken`, `ListTokens`); proxy HTTP (`GET /v1/internal/auth-probe`, `GET /v1/orgs/{org_id}/auth-probe`, `POST /v1/chat/completions` stub → 501); `/health`, `/ready`, `/metrics`. Error envelope per ADR-0013 / `packages/apierror`.
+> **Operator platform contract:** The historical Phase 4 dashboard work is gated by Track P. The currently mounted, provisional core read slices include D1 overview/platform health, D2 agent/memory/evidence and metadata trace list/detail, D3 session metadata, and D5 directive-version metadata. Each route and its exclusions are recorded in the status table above; planned contracts for query, privacy, usage/cost, incidents, and operator actions are not route evidence. A permission constant or database table is not an API implementation.
+> **Phase 1 historical baseline (2026-06, superseded):** Auth gRPC (`ValidateToken`, `ValidateAgent`, `CreateToken`, `RevokeToken`, `ListTokens`); proxy HTTP (`GET /v1/internal/auth-probe`, `GET /v1/orgs/{org_id}/auth-probe`, chat); `/health`, `/ready`, `/metrics`. Chat forwards to a registered provider and returns `501 PROVIDER_NOT_CONFIGURED` only when no provider matches the requested model; current behavior is stated in the status table above and under `POST /v1/chat/completions`. Error envelope per ADR-0013 / `packages/apierror`.
 >
-> **Phase 2+ (below):** REST resources for memories, sessions, agents, directives, analytics, and dashboard APIs are **specified but not implemented** unless a mounted implementation record is called out above. See the [status ledger](https://ibexharness.com/docs/architecture/status-and-evidence).
+> **Phase 2+ (below):** REST resources for memories, sessions, directive mutation/CRUD, analytics, and dashboard APIs are **specified but not implemented** unless a mounted implementation record is called out above. The operator directive metadata-only GET routes are the explicit exception described above. See the [status ledger](https://ibexharness.com/docs/architecture/status-and-evidence).
 
 ## 🎯 API Design Philosophy
 
@@ -55,7 +70,7 @@ Every operator request, stream, export, deletion, replay, and asynchronous job d
 
 2. **Explicit over implicit**: Error responses tell you exactly what went wrong and how to fix it. No cryptic error codes.
 
-3. **Versioned from day one**: Breaking changes never affect existing integrations. Old versions supported for 12 months minimum after deprecation notice.
+3. **Versioned from day one**: a breaking change is **detected**, not impossible. The committed OpenAPI snapshot (`services/api/openapi.snapshot.json`) is diffed against a git baseline by `make api-breaking` — `origin/main` at the merge-base by default, or a release tag such as `make api-breaking BASE=v0.1.9` for the released contract — and protobuf shapes are diffed by `make proto-breaking` (`buf breaking`). Both are **local gates today**: `buf-breaking` runs in CI on Go-touching changes as an advisory job (`continue-on-error: true`) and `api-breaking` is not wired into any workflow, so neither is a required status check. A green local run is evidence, not a guarantee: pin the contract version you integrate against. A deprecated contract is supported for a recorded window of at least 180 days (`stable`) or 31 days (`beta`) measured from the date it was announced (`announced_on`, which cannot precede its `notice_date`), and the same window applies to REST routes, gRPC methods, and MCP tool schemas — recorded in [`architecture-v2/contracts/deprecations.json`](architecture-v2/contracts/deprecations.json) and schema-validated in CI. See [Compatibility and Versioning](architecture-v2/16-compatibility-and-versioning.md).
 
 4. **Idempotent where possible**: Safe to retry on network failure. Every write operation accepts an idempotency key.
 
@@ -317,14 +332,16 @@ HTTP 500 - Internal Server Error
   INTERNAL_ERROR           -- Unexpected server error
 
 HTTP 501 - Not Implemented
-  PROVIDER_NOT_CONFIGURED  -- LLM provider not configured (Phase 1 proxy stub)
-  DATABASE_ERROR           -- Database operation failed
-  UPSTREAM_ERROR           -- External service error
+  PROVIDER_NOT_CONFIGURED  -- No provider is registered for the requested model
 
 HTTP 503 - Service Unavailable
   SERVICE_DEGRADED         -- Running in degraded mode
   MAINTENANCE_MODE         -- Planned maintenance window
 ```
+
+`PROVIDER_NOT_CONFIGURED` is the only `501` code `packages/apierror` defines (`packages/apierror/codes.go`:21-22). The
+chat route no longer returns `501` for anything else: a registered provider that fails before the response starts maps
+to `503 PROVIDER_UNAVAILABLE` or `504 PROVIDER_TIMEOUT`, as described under `POST /v1/chat/completions`.
 
 ### Idempotency Keys
 
@@ -374,6 +391,126 @@ Returns `schema_version` (`operator.overview.v1`), organization identity/status,
 
 The canonical response models and path inventory are maintained in [`services/api/openapi.snapshot.json`](../services/api/openapi.snapshot.json) and generated route inventory. Local two-tenant RLS and Console browser evidence is recorded in [`D1_READINESS.md`](console/D1_READINESS.md); hosted AuthService, canonical-origin, four-role/two-tenant, performance, SSE drain, and rollback evidence is still required before 4.D.1 acceptance.
 
+### GET /v1/operator/agents
+
+Returns a cursor-paginated, tenant-scoped list of non-deleted agents. Query parameters are `limit` (1–100, default 50), `status`, `tags`, `search`, and the opaque `cursor` returned by the previous page. Each row contains `id`, `slug`, `name`, `description`, `status`, `default_provider`, `default_model`, `tags`, `total_sessions`, `total_memories`, `total_tokens_used`, `last_active_at`, `created_at`, and `updated_at`.
+
+The projection deliberately excludes `org_id`, `config`, and `metadata`. `total_sessions`, `total_memories`, and `total_tokens_used` are the counts maintained by the management plane; they are not recomputed by the operator read.
+
+### GET /v1/operator/agents/{agent_id}
+
+Returns the same projection for one non-deleted agent in the authenticated organization. A missing agent and an agent owned by another tenant both return `NOT_FOUND` (HTTP 404) to avoid an existence leak.
+
+Both routes require an AuthService-backed operator session outside development, `OPERATOR_METADATA_READ`, an organization-bound database transaction, and `Cache-Control: no-store`. They reuse the management agent query, so the tenant filter is explicit in SQL and enforced again by RLS. Local two-tenant coverage is in `services/api/tests/integration/test_operator_overview_rls.py`.
+
+### Mounted operator route inventory
+
+The routes below are mounted in `services/api` and appear in `services/api/scripts/route_inventory.json`; each row's
+contract ID is the registry value, not a name chosen here. Every operator route requires the operator access cookie and
+is non-cacheable; `GET` reads additionally require `OPERATOR_METADATA_READ` and derive the organization from verified
+session claims. Request and response models are maintained in `services/api/openapi.snapshot.json`.
+
+| Method | Path | Contract ID | Router |
+| --- | --- | --- | --- |
+| `GET` | `/v1/operator/context` | `operator.context.read.v1` | `operator_overview.py` |
+| `GET` | `/v1/operator/overview` | `operator.overview.read.v1` | `operator_overview.py` |
+| `GET` | `/v1/operator/agents` | `operator.agents.read.v1` | `operator_agents.py` |
+| `GET` | `/v1/operator/agents/{agent_id}` | `operator.agents.get.v1` | `operator_agents.py` |
+| `GET` | `/v1/operator/sessions` | `operator.sessions.read.v1` | `operator_sessions.py` |
+| `GET` | `/v1/operator/sessions/{session_id}` | `operator.sessions.get.v1` | `operator_sessions.py` |
+| `GET` | `/v1/operator/memories` | `operator.memories.read.v1` | `operator_memories.py` |
+| `GET` | `/v1/operator/memories/{memory_id}` | `operator.memories.get.v1` | `operator_memories.py` |
+| `GET` | `/v1/operator/directives` | `operator.directives.read.v1` | `operator_directives.py` |
+| `GET` | `/v1/operator/directives/{directive_id}` | `operator.directives.get.v1` | `operator_directives.py` |
+| `GET` | `/v1/operator/evidence/summary` | `operator.evidence.summary.v1` | `operator_evidence.py` |
+| `GET` | `/v1/operator/evidence/deletions` | `operator.evidence-deletions.read.v1` | `operator_evidence_deletions.py` |
+| `GET` | `/v1/operator/platform/health` | `operator.platform.health.v1` | `platform.py` |
+| `GET` | `/v1/operator/traces` | `operator.traces.read.v1` | `operator_traces.py` |
+| `GET` | `/v1/operator/traces/{trace_id}` | `operator.traces.get.v1` | `operator_traces.py` |
+| `GET` | `/v1/operator/traces/runs/{run_id}` | `operator.traces-runs.get.v1` | `operator_traces.py` |
+| `GET` | `/v1/operator/events/stream` | `operator.events.stream.v1` | `operator_events.py` |
+| `POST` | `/v1/operator/session/login` | `operator.session.login.v1` | `session.py` |
+| `POST` | `/v1/operator/session/logout` | `operator.session.logout.v1` | `session.py` |
+| `POST` | `/v1/operator/session/refresh` | `operator.session.refresh.v1` | `session.py` |
+| `GET` | `/v1/operator/session/me` | `operator.session.me.v1` | `session.py` |
+
+### Tenant management route inventory
+
+The management API also mounts the tenant routes below. They are `stable` registry contracts; only the agent, token,
+provider, rate-limit, and model-policy families have prose sections in this document, and the remaining rows are listed
+here so the reference is complete rather than silently partial. Every one requires a bearer token with the permission
+its router enforces; the tenant is `{org_id}` or derived from the token.
+
+| Method | Path | Contract ID | Router |
+| --- | --- | --- | --- |
+| `GET` | `/v1/organizations/{org_id}` | `management.organizations.get.v1` | `organizations.py` |
+| `PATCH` | `/v1/organizations/{org_id}` | `management.organizations.update.v1` | `organizations.py` |
+| `DELETE` | `/v1/organizations/{org_id}` | `management.organizations.delete.v1` | `organizations.py` |
+| `POST` | `/v1/organizations/{org_id}/suspend` | `management.organizations.suspend.v1` | `organizations.py` |
+| `GET` | `/v1/organizations/{org_id}/deletion-jobs/{job_id}` | `management.deletion-jobs.get.v1` | `organizations.py` |
+| `GET` | `/v1/organizations/{org_id}/budget-periods` | `management.budget-periods.read.v1` | `billing.py` |
+| `POST` | `/v1/organizations/{org_id}/budget-periods` | `management.budget-periods.create.v1` | `billing.py` |
+| `GET` | `/v1/organizations/{org_id}/rate-cards` | `management.rate-cards.read.v1` | `billing.py` |
+| `POST` | `/v1/organizations/{org_id}/rate-cards` | `management.rate-cards.create.v1` | `billing.py` |
+| `POST` | `/v1/organizations/{org_id}/rate-cards/{card_id}/versions` | `management.rate-cards.versions.v1` | `billing.py` |
+| `POST` | `/v1/organizations/{org_id}/usage/query` | `management.usage.query.v1` | `usage_query.py` |
+| `GET` | `/v1/organizations/{org_id}/capture-policies` | `management.capture-policies.read.v1` | `capture_policies.py` |
+| `POST` | `/v1/organizations/{org_id}/capture-policies` | `management.capture-policies.create.v1` | `capture_policies.py` |
+| `GET` | `/v1/organizations/{org_id}/capture-policies/resolved` | `management.capture-policies.resolved.v1` | `capture_policies.py` |
+| `PATCH` | `/v1/organizations/{org_id}/capture-policies/{policy_id}` | `management.capture-policies.update.v1` | `capture_policies.py` |
+| `DELETE` | `/v1/organizations/{org_id}/capture-policies/{policy_id}` | `management.capture-policies.delete.v1` | `capture_policies.py` |
+| `GET` | `/v1/organizations/{org_id}/legal-holds` | `management.legal-holds.read.v1` | `legal_holds.py` |
+| `POST` | `/v1/organizations/{org_id}/legal-holds` | `management.legal-holds.create.v1` | `legal_holds.py` |
+| `POST` | `/v1/organizations/{org_id}/legal-holds/{hold_id}/clear` | `management.legal-holds.clear.v1` | `legal_holds.py` |
+| `GET` | `/v1/users` | `management.users.read.v1` | `users.py` |
+| `POST` | `/v1/users` | `management.users.create.v1` | `users.py` |
+| `GET` | `/v1/users/{user_id}` | `management.users.get.v1` | `users.py` |
+| `PATCH` | `/v1/users/{user_id}` | `management.users.update.v1` | `users.py` |
+| `DELETE` | `/v1/users/{user_id}` | `management.users.delete.v1` | `users.py` |
+| `GET` | `/v1/agents` | `management.agents.read.v1` | `agents.py` |
+| `POST` | `/v1/agents` | `management.agents.create.v1` | `agents.py` |
+| `GET` | `/v1/agents/{agent_id}` | `management.agents.get.v1` | `agents.py` |
+| `PATCH` | `/v1/agents/{agent_id}` | `management.agents.update.v1` | `agents.py` |
+| `DELETE` | `/v1/agents/{agent_id}` | `management.agents.delete.v1` | `agents.py` |
+| `POST` | `/v1/agents/{agent_id}/activate` | `management.agents.activate.v1` | `agents.py` |
+| `POST` | `/v1/agents/{agent_id}/pause` | `management.agents.pause.v1` | `agents.py` |
+| `POST` | `/v1/agents/{agent_id}/archive` | `management.agents.archive.v1` | `agents.py` |
+| `GET` | `/v1/tokens` | `management.tokens.read.v1` | `tokens.py` |
+| `POST` | `/v1/tokens` | `management.tokens.create.v1` | `tokens.py` |
+| `GET` | `/v1/tokens/{token_id}` | `management.tokens.get.v1` | `tokens.py` |
+| `DELETE` | `/v1/tokens/{token_id}` | `management.tokens.delete.v1` | `tokens.py` |
+| `GET` | `/v1/tenant/ping` | `management.tenant.ping.v1` | `tenant.py` |
+| `POST` | `/v1/auth/step-up` | `management.auth.step-up.v1` | `step_up.py` |
+
+### POST /v1/auth/step-up
+
+**Mint a step-up proof**
+
+Exchanges a TOTP code for a short-lived, action-bound proof that a high-impact mutation requires in the
+`X-IBEX-Step-Up` header. The request body carries only `action` and `code`; the organization, subject, and session the
+proof binds to are read from the verified bearer token, never from the body. The caller must already hold the
+permission the action needs (`org.delete` requires `ORG_SETTINGS_WRITE`), so a proof never grants authority the caller
+did not have.
+
+| Field | Meaning |
+| --- | --- |
+| `action` | The mutation the proof is for. Closed set; an unknown value is `400 INVALID_REQUEST`. |
+| `code` | The current TOTP code. An invalid code is `401 INVALID_TOKEN`; the attempt gate is `429 RATE_LIMITED`; an Auth outage is `503 SERVICE_DEGRADED`, so a correct code typed during a blip is not reported as wrong. |
+| `token` (response) | The proof to send as `X-IBEX-Step-Up`. Single-use and short-lived. |
+| `expires_at` (response) | When the proof stops being accepted, when Auth reports it. |
+
+The bearer must be **user-scoped**. A token with no user id (a userless PAT) is refused with
+`403 INSUFFICIENT_PERMISSIONS` and `User-scoped token required` before Auth is called: the only registered action is
+owner-role gated, and AuthService issues no proof for a caller with no user. Scripted teardown uses a user-scoped PAT
+plus TOTP, not a userless PAT.
+
+`DELETE /v1/organizations/{org_id}` requires this proof in addition to the bearer: an owner bearer without it is
+refused with `403 INSUFFICIENT_PERMISSIONS` and no deletion job is enqueued. A proof minted for another organization,
+another subject, another session, or another action is refused with the same `403` and the same message, so the
+refusal is not an oracle. The route is owner-role gated, so its bearer is user-scoped for the same reason issuance
+is. `POST /v1/operator/session/login` and the operator cookie surface are unaffected: the bearer stays the only
+credential this route accepts.
+
 ---
 
 ## Memories API
@@ -388,9 +525,11 @@ Creates a new memory for an agent. Automatically handles deduplication, embeddin
 
 | Status | Stages / steps |
 |--------|----------------|
-| **Implemented** (ADR-0054–0056) | `validate → PII → exact dedup → embed → near-dup → conflict` |
+| **Implemented** (ADR-0054–0056) | `validate → injection → PII → exact dedup → embed → near-dup → conflict` |
 | **Implemented** (ADR-0057, issue #620) | HTTP handler + **DB write** (insert + apply `pending_supersede_targets`) + unique-violation→bump/`409` + after-commit **cache update** + **index**/vector upsert |
 | **Implemented** (ADR-0048, issue #630) | Optional `labels[]` — transactional `memory_labels` insert; scalar `category` synced by DB trigger |
+
+The `injection` stage quarantines instruction-shaped content before redaction, exact dedup, embedding, near-dup, and conflict detection ever see it, returning `202` with `quarantine_reason: "prompt_injection_heuristic"` and `status: "quarantined"`.
 
 Request/response shapes below are the **existing** contract — do not invent a parallel API.
 
@@ -503,13 +642,16 @@ X-Idempotency-Key: {uuid}
     "id": "...",
     "status": "quarantined",
     "lifecycle_revision": 1,
-    "pii_detected": true
+    "pii_detected": true,
+    "quarantine_reason": "pii_low_confidence"
   },
   "meta": {
     "message": "Memory quarantined for review due to PII detection"
   }
 }
 ```
+
+`quarantine_reason` is always present on a `202`: `pii_low_confidence` for a PII quarantine, `prompt_injection_heuristic` for an injection-heuristic quarantine (same shape, `"pii_detected": false`, `"message": "Memory quarantined for review due to suspected prompt injection"`).
 
 ---
 
@@ -598,10 +740,18 @@ Content-Type: application/json
 **Response: 200 OK**
 
 ```json
-{"data":{"memory_id":"a1b2c3d4-e5f6-7890-abcd-ef1234567890","revision":5,"tombstoned":true}}
+{"data":{"memory_id":"a1b2c3d4-e5f6-7890-abcd-ef1234567890","revision":5,"tombstoned":true},"erasure":{"state":"pending","stores":{"objectstore":"pending","session_event":"pending"}}}
 ```
 
-**Errors:** `401 MISSING_TOKEN` when authentication is absent or invalid; `403 INSUFFICIENT_PERMISSIONS` when the verified token lacks `memory:write`; `403 AGENT_SCOPE_REQUIRED` when it is not agent-scoped; `404 NOT_FOUND` for a missing or out-of-scope memory; `409 STALE_LIFECYCLE_REVISION` when the expected revision is stale or already tombstoned; `422` for an invalid UUID or request body / non-positive `expected_revision`; `503 SERVICE_DEGRADED` when authentication is unavailable; and `503 DATABASE_UNAVAILABLE` when the database transaction cannot be completed. No content, embedding, or other memory body is returned in the lifecycle event. No lifecycle relay or downstream consumer is currently registered.
+`erasure` is additive: `data` keeps exactly the fields it had. `state` is the job state of the erasure this forget queued — `pending`, `partial`, `complete`, or `failed` — read from the lifecycle outbox row the forget wrote. `stores` reports one status per store the consumer can **prove** absent, read from the per-memory erasure receipts: `pending` (no proof yet), `verified` (the store confirmed absence), `failed` (the store did not confirm it), or `not_applicable` (the memory has no copy recorded in that store). `failed` and `not_applicable` are distinct facts and are never reported as `verified`. A `verified` receipt proves the addresses its proof covered, not the whole store; while `state` is `failed`, no store is reported `verified`, because the job settled without proving every address this revision records and a copy at an unproven address may survive. The downgrade is coarse: `stores.*` is a **lower bound** under a failed job — a store reported `failed` may in fact be proven for every address this revision records — and `state` is the only authority on whether the erasure settled.
+
+`stores` covers `objectstore` and `session_event` only. **ClickHouse is not reported, and this endpoint makes no claim about it.** The consumer can only prove a store whose copies are recorded in `ibex_core.memory_artifact_refs`, and nothing writes a per-memory ClickHouse locator, so a missing ClickHouse ref means "not checked", not "no copy". Reporting `not_applicable` there would certify an erasure nobody performed. ClickHouse evidence is erased by the org-deletion saga, which proves absence org-wide; a per-memory ClickHouse proof is an open gap, tracked rather than asserted.
+
+A fresh forget is always `pending`: erasure happens after the tombstone commits, in `ibex.worker.lifecycle.erase_memory`, and no route yet re-reads a settled erasure state for an already-forgotten memory. The block therefore states what is proven at the moment of the forget and does not promise more; the receipts and the outbox row are the durable record a future read can serve. If the proof cannot be read at all, the response reports `pending` rather than failing a forget that already committed.
+
+**Errors:** `401 MISSING_TOKEN` when authentication is absent or invalid; `403 INSUFFICIENT_PERMISSIONS` when the verified token lacks `memory:write`; `403 AGENT_SCOPE_REQUIRED` when it is not agent-scoped; `404 NOT_FOUND` for a missing or out-of-scope memory; `409 STALE_LIFECYCLE_REVISION` when the expected revision is stale or already tombstoned; `422` for an invalid UUID or request body / non-positive `expected_revision`; `503 SERVICE_DEGRADED` when authentication is unavailable; and `503 DATABASE_UNAVAILABLE` when the database transaction cannot be completed. No content, embedding, or other memory body is returned in the lifecycle event.
+
+The erasure consumer is `ibex.worker.lifecycle.erase_memory` (`services/worker/app/tasks/lifecycle_erasure/`), scheduled on the maintenance beat. It claims undelivered `memory_lifecycle_outbox` rows for the erasure event types (`forgotten`, `purged`, `expired`), deletes the memory's object-store objects and `session_events` rows by the locators in `ibex_core.memory_artifact_refs`, and writes one `ibex_core.erasure_store_receipts` row per store it proves. The `session_events` delete runs as `ibex_purge`, not as the request-path identity: `ibex_app` holds no `DELETE` on that append-only audit trail. If a ref names a ClickHouse event the consumer deletes and receipts that too, but no producer records one, so ClickHouse is not part of the proof. It is a per-memory erasure consumer only; no general lifecycle relay/subscriber exists.
 
 Search and create responses include `lifecycle_revision` so a client can supply the revision precondition. `expires_at` is a soft visibility gate for ordinary retrieval and does not tombstone or erase a memory. The historical conflict-candidate mode remains internal and always excludes tombstones.
 
@@ -666,6 +816,88 @@ Authorization: Bearer {token}
   }
 }
 ```
+
+---
+
+### GET /v1/memories/{memory_id}/lineage
+
+**Read the bounded relationship lineage of a memory (phase 5.B.1 / ADR-0094)**
+
+Walks `memory_relationships` in **both directions** — what this memory replaced and what replaced it — plus
+`contradicts`, `specializes`, `generalizes`, `merged_from`, and `derived_from` edges. Served by the memory service.
+
+**Required Permission:** `memory:read`
+
+**Request:**
+
+```http
+GET /v1/memories/a1b2c3d4-e5f6-7890-abcd-ef1234567890/lineage?max_depth=3
+Authorization: Bearer {token}
+```
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `max_depth` | integer | No | 1–5, default 3. The cap is enforced in the traversal query. |
+
+**Response: 200 OK**
+
+```json
+{
+  "data": {
+    "memory_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+    "status": "superseded",
+    "tombstoned": false,
+    "supersession_tip": "b2c3d4e5-f6a7-8901-bcde-f12345678901",
+    "max_depth": 3,
+    "truncated": false,
+    "edges": [
+      {
+        "source_memory_id": "b2c3d4e5-f6a7-8901-bcde-f12345678901",
+        "target_memory_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        "relationship_type": "supersedes",
+        "confidence": 0.95,
+        "depth": 1,
+        "from_memory_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        "other": {
+          "memory_id": "b2c3d4e5-f6a7-8901-bcde-f12345678901",
+          "status": "active",
+          "tombstoned": false
+        }
+      }
+    ]
+  }
+}
+```
+
+**Contract notes**
+
+- `edges` is capped at 100 with `truncated=true` when more exist; the depth cap, the cycle break, and a `500ms`
+  statement timeout are properties of the query, so a pathological graph terminates with an error instead of an
+  unbounded response.
+- `from_memory_id` is the node the walk arrived from, so a client can rebuild the chain without inferring direction
+  from `depth`.
+- `supersession_tip` is the current tip of the supersession chain, resolved by `ibex_core.resolve_supersession_tip`
+  within that helper's own 5-hop cap. It is a property of the memory, not of the walk: narrowing `max_depth` never
+  changes which memory is current. It equals `memory_id` when nothing superseded the memory, and also when the chain
+  head belongs to another agent — an agent-scoped caller is never handed a peer's memory id through this field. It is
+  `null` when the chain is longer than the helper's 5-hop cap: the true head is unknown, and naming an intermediate
+  would be wrong. A client should treat `null` as "superseded, current version unresolved", not as "no successor".
+- An agent-scoped token only traverses nodes that belong to its own agent; an edge pointing at another agent's memory is
+  not returned. An org-scoped token sees the whole organization's graph.
+- `other.status` / `other.tombstoned` come from a join, so a replacement that was later deleted reads as deleted rather
+  than as a live link.
+
+**Response: 404 Not Found** — the memory is outside the caller's organization, or outside an agent-scoped token's
+agent. Both cases are the same response on purpose: a distinguishable answer would leak existence.
+
+```json
+{ "detail": { "code": "NOT_FOUND", "message": "Memory not found" } }
+```
+
+**Errors:** `400` invalid `max_depth`, `401`/`403` auth, `404` not visible, `503` database unavailable.
+
+**Observability:** `ibex_memory_lineage_queries_total{result="found|empty|not_found|error"}` and the
+`ibex_memory_lineage_seconds` histogram.
 
 ---
 
@@ -874,7 +1106,8 @@ Here the episodic memory has **higher cosine similarity** (0.91) but ranks **sec
           "confidence": 0.95,
           "status": "active",
           "created_at": "2024-01-15T10:30:45.123Z",
-          "updated_at": "2024-01-15T10:30:45.123Z"
+          "updated_at": "2024-01-15T10:30:45.123Z",
+          "conflict_groups": []
         },
         "similarity": 0.94,
         "rank": 1,
@@ -887,9 +1120,64 @@ Here the episodic memory has **higher cosine similarity** (0.91) but ranks **sec
 
 **Errors:** `400` validation, `401`/`403` auth, `503` embedder unavailable (`EMBEDDING_FAILED`) or read path not configured.
 
-**Observability:** `ibex_memory_search_fallback_total{triggered="true|false"}` — Grafana panel on Memory Service dashboard.
+**Unresolved-conflict suppression (phase 5.B.2 / ADR-0094).** When the conflict stage escalates an incoming memory
+against an existing one, `memory_conflict_escalations` keeps a `pending` row until an operator resolves or dismisses it.
+Both sides are otherwise ordinary active memories, so a page could return a claim and its unresolved contradiction.
+The read path resolves the pending escalation ids each hydrated row belongs to and keeps only the highest-ranked side:
+a hit is dropped when it shares an escalation with a hit already kept above it. The response field `conflict_groups`
+carries those ids (empty for a conflict-free memory), which is also how the context service applies the same rule
+across the hot + cold merge. The ids are org-scoped: an agent-scoped page can name an escalation whose other side
+belongs to a peer agent, but never that memory's id or content. Suppression happens before the page is cut, so a pair costs one slot and the slot is
+refilled from the remaining fused candidates (hybrid) or from the full-text supplement (sparse fallback) rather than
+shortening the page; a reranked page can come back one shorter because its window has nothing left inside it to refill
+from. The Tier-1 PII re-check runs **before** the collapse, so a blocked higher-ranked side cannot take its counterpart
+with it. Authority is the escalation row, **not** a `contradicts` edge: no production code writes `contradicts` edges.
 
-**Toggle:** `IBEX_MEMORY_SEARCH_FALLBACK_ENABLED` (default `true`).
+**Observability:** `ibex_memory_search_fallback_total{triggered="true|false"}`,
+`ibex_memory_search_hybrid_total{vector="true|false",full_text="true|false"}`,
+`ibex_memory_conflict_suppressed_total` (hits dropped as the losing side of a pending conflict, counted from the ranked candidate set before the page slice), and
+`ibex_memory_rerank_total{result="applied|degraded|skipped"}` with the
+`ibex_memory_rerank_seconds` histogram — Grafana panels on the Memory Service dashboard.
+
+**Retrieval modes.** Two modes exist; the mode is chosen per request, not per caller:
+
+| Mode | Toggle | Behaviour |
+|---|---|---|
+| Sparse fallback (default) | `IBEX_MEMORY_SEARCH_FALLBACK_ENABLED` | Vector ANN first. The GIN full-text channel runs **only** when the vector page is short and the query is searchable. Duplicates keep the vector candidate. |
+| Hybrid | `IBEX_MEMORY_SEARCH_HYBRID_ENABLED` | Both channels run in parallel for every searchable query, regardless of how full the vector page is. The union is ordered by reciprocal rank fusion, `Σ 1/(k + rank)` with `k = IBEX_MEMORY_SEARCH_RRF_K` (default `60`). Ranks start at 1, a hit both channels return sums both terms, and ties break on memory id. |
+
+In hybrid mode each channel is capped at `limit`, so the fused union is at most `2 × limit`. With reranking **off**,
+only the top `limit` fused candidates are admitted, so hydration stays bounded by the page size; a page that comes up
+short after a confidence, relevance, or PII drop is refilled from the remaining fused candidates. With reranking **on**,
+the admitted window is the fused union capped by `IBEX_MEMORY_RERANK_MAX_CANDIDATES`, so a candidate beyond fused
+position `limit` can still enter the page. Fusion decides **which** candidates are admitted — the only stage that can
+weigh a cosine rank against a `ts_rank_cd` rank — and composite scoring (ADR-0068) still decides the presented order
+inside that window. A candidate keeps its own channel score (cosine for vector,
+clamped `ts_rank_cd` for full text) and a duplicate keeps the vector score. Hybrid defaults to **off** until the phase
+5.C.1 gold-set comparison reads the change as an improvement; the dev compose bundle enables it.
+
+**Cross-encoder rerank (optional, phase 5.A.3).** With `IBEX_MEMORY_RERANK_ENABLED=true` and hybrid on, the fused window
+— capped at `IBEX_MEMORY_RERANK_MAX_CANDIDATES` (default `50`) — is hydrated and scored by a TEI reranker
+(`POST /rerank`, `BAAI/bge-reranker-v2-m3` or any served reranker). The cross-encoder score **replaces the relevance
+component** of composite scoring; it does not replace the ordering, so recency, confidence, usefulness, and the
+relevance floor keep their ADR-0068 meaning. The HTTP `source` field still reports retrieval provenance
+(`vector`/`full_text`), not the reranker.
+
+Only content that passes the read-path Tier-1 PII guard is sent to the reranker: blocked rows are filtered before the
+documents are built, so a stored email or SSN never reaches the inference endpoint.
+
+The rerank **stage** is bounded by `IBEX_MEMORY_RERANK_TIMEOUT_MS` (default `100`) and has no retries by default. The
+window is sent as one `POST /rerank` when it fits `IBEX_MEMORY_RERANK_CLIENT_BATCH_SIZE` (default `32`), otherwise as
+that many concurrent requests, all of which must succeed. That cap does not bound the rest of the request, which already
+paid for retrieval and hydration. A timeout, transport error,
+auth failure, or malformed response increments `ibex_memory_rerank_total{result="degraded"}` and the request returns the
+fused order — a slow reranker never turns a search into an error. A page the relevance floor empties after reranking
+returns the fused order and increments `ibex_memory_rerank_total{result="emptied"}`; a page that is merely shorter than
+`limit` keeps the reranked order. The flag is off by default and has no effect unless hybrid retrieval is enabled;
+enabling it is a latency decision that needs the measurement phase 5.C.3 defines.
+
+Tenant scoping is identical in both modes: each channel carries explicit `org_id` and `agent_id` predicates plus the
+status, tombstone, and validity fence. Fusion only reorders ids and reads no data.
 
 ---
 
@@ -2563,7 +2851,7 @@ Drop-in replacement for OpenAI's chat completions endpoint. Context and memory i
 
 **Service route (direct proxy):** `POST /v1/chat/completions` — same handler; `/proxy` is the external gateway path prefix.
 
-**Phase 1 behavior:** Authenticated requests with valid JSON are parsed; response is **501 Not Implemented** with `PROVIDER_NOT_CONFIGURED` until Phase 2 provider forwarding. Malformed JSON returns **400** with `INVALID_JSON`.
+**Current behavior:** Authenticated requests with valid JSON are validated, matched to a registered provider, and forwarded (streaming and non-streaming). When no provider is registered for the requested model the response is **501 Not Implemented** with `PROVIDER_NOT_CONFIGURED`. A registered provider that fails before the response starts is mapped by `packages/provider.MapError`: an upstream **400** returns **400** `INVALID_REQUEST`, an upstream **429** returns **429** `RATE_LIMITED`, and every other upstream 4xx/5xx without a successful fallback returns **503** `PROVIDER_UNAVAILABLE`; a provider timeout returns **504** `PROVIDER_TIMEOUT`. Client-fault 4xx responses (including 429) never trigger provider fallback; a 5xx may fall back up to `IBEX_PROVIDER_FALLBACK_MAX_DEPTH` hops (default `1`) before the 503 is returned. Malformed JSON returns **400** with `INVALID_JSON`. Once an SSE stream has started the status line is already **200**; a provider failure mid-stream ends the stream without a `[DONE]` event, so **200 does not prove the stream completed**.
 
 **Request:**
 
@@ -2912,24 +3200,44 @@ v2 (future):   Announced when breaking changes needed
 
 ### Deprecation Process
 
+A deprecation is recorded in [`architecture-v2/contracts/deprecations.json`](architecture-v2/contracts/deprecations.json)
+before it is announced, and the record is checked in CI. The window is `sunset_date - announced_on` and must be at least
+**180 days** for a `stable` contract and **31 days** for a `beta` contract; only an entry with no recorded announcement
+is measured from its `notice_date`. An `announced` entry must record `announced_on`, and it may not be earlier than its
+`notice_date`. The same rule covers REST routes, gRPC methods, and MCP tool schemas; the full policy is
+[Compatibility and Versioning](architecture-v2/16-compatibility-and-versioning.md).
+
 ```text
-Month 0:   Breaking change identified
-Month 1:   New version launched, deprecation notice sent
-           Old version: Deprecation header added to responses
-Month 1-12: Both versions supported
-Month 12:  Old version receives no new features
-Month 13:  Old version returns 410 Gone with migration guide
+notice_date:    The deprecation is planned and recorded as `proposed`. No consumer has been told yet.
+announced_on:   The notice is published and the record moves to `announced`. The support window starts here,
+                not at notice_date, so a record cannot spend its own planning delay as part of the window.
+announced_on -> sunset_date:
+                The deprecated contract stays supported for the whole window and keeps receiving security and
+                correctness fixes. That is not conditional on a successor: the successor may not exist yet, and
+                its availability is a separate fact — named by the `Link: rel="successor-version"` relation and
+                by the record's `successor` field — never a precondition of the support the deprecated contract
+                gets.
+sunset_date:    At least 180 days (stable) or 31 days (beta) after `announced_on`. The contract is removed, or
+                returns 410 Gone with a link to the migration note.
 ```
 
-**Deprecation Headers (reference example only; hostnames and dates require verification):**
+A gRPC method or an MCP tool has no standard deprecation header, so for those surfaces the record is the notice of
+record: `headers_implemented` stays `false`, and the method comment or tool description names the successor. Only a REST
+entry (`surface: rest`) sets `headers_implemented: true`, and only once an emitter ships. The check trusts that flag plus
+an `evidence` path that exists; it does not prove an emitter, and a green run does not mean a response carries the
+headers.
+
+**Standard deprecation headers (what a REST emitter must send; nothing in `services/` emits them today):**
 
 ```http
-X-IBEX-Deprecation: true
-X-IBEX-Deprecation-Date: 2025-01-15
-X-IBEX-Sunset-Date: 2025-06-01
-X-IBEX-Successor: {api-origin}/v2/
+Deprecation: @1798761600
+Sunset: Wed, 30 Jun 2027 00:00:00 GMT
 Link: <{public-docs-origin}/migration/v1-to-v2>; rel="deprecation"
+Link: <{api-origin}/v2/>; rel="successor-version"
 ```
+
+`@1798761600` is `Fri, 01 Jan 2027 00:00:00 GMT`, and the `Sunset` value is exactly 180 days later — the `stable`
+window. A `beta` notice from the same date would sunset no earlier than `Mon, 01 Feb 2027 00:00:00 GMT`.
 
 ---
 

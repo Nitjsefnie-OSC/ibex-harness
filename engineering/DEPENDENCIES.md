@@ -215,7 +215,7 @@ Targets:
 
 Targets:
 
-- avoid heavy UI frameworks beyond Next.js + Tailwind
+- use the Nuxt 4 + Vue 3 + Nitro stack (ADR-0088); do not add React or Next.js
 - avoid large chart libs unless justified (bundle size budgets)
 - do not introduce “utility” libs for trivial helpers (prefer small local helpers)
 
@@ -342,17 +342,19 @@ Avoid:
 
 Required:
 
-- Next.js
-- React
+- Nuxt 4 + Vue 3
+- Nitro (`node-server` preset)
 - TypeScript
-- Tailwind
-- TanStack Query
-- Zustand
-- Sentry (optional)
-- Observable Plot / Recharts (as needed)
+- Tailwind CSS v4
+- shadcn-vue and reka-ui
+- zod (runtime response validation at the BFF)
+- @tanstack/vue-table (table state)
+- @lucide/vue (icons)
+- @unovis/vue only where a designed chart exists; never a fabricated series
 
 Avoid:
 
+- React and Next.js (superseded by ADR-0088)
 - lodash (prefer native JS)
 - moment (prefer date-fns or Temporal polyfill if truly needed)
 - axios (prefer fetch)
@@ -378,7 +380,14 @@ Avoid:
 
 ### 9.0 Unified scanning (active)
 
-- **OSV Scanner** (`osv-scan` in `.github/workflows/ci.yml`): recursive scan of `go.sum` and future lockfiles; fails on CRITICAL/HIGH; SARIF to GitHub Security.
+- **OSV Scanner** (`osv-scan` in `.github/workflows/ci.yml`): one invocation over `pnpm-lock.yaml` and every
+  `uv.lock` (fifteen of them, listed explicitly); fails on CRITICAL/HIGH; SARIF to GitHub Security. Go module
+  vulnerabilities are covered by `govulncheck` instead (reachable-code analysis, ADR-0008), so `go.sum` is not passed
+  to this job.
+- **Why the Python lockfiles are listed:** before this, `--lockfile pnpm-lock.yaml` was the only input — Trivy scans
+  images and the filesystem, bandit is SAST, and `govulncheck` is Go-only — so no Python manifest was ever scanned and
+  a Python CVE could reach a release unnoticed. A local run of the same fifteen-lockfile invocation (2026-11-17)
+  reported no advisory; the cost is ~12 s against the OSV API.
 - **Dependabot** (`.github/dependabot.yml`): `github-actions` + root `gomod` at `/` (weekly),
   plus **`pip` for `/services/memory`** (enabled for m3.C.1 / `uv.lock`). Automated dependency
   PRs are the primary CVE remediation between CI runs.
@@ -403,6 +412,76 @@ Also extend golangci-lint paths for new Go services (see [AGENTS.md](../AGENTS.m
 
 **Pre-release:** No tagged release ships with open CRITICAL dependency findings in required scans. Waivers require a linked issue and expiry date in `DEPENDENCIES.md` or an ADR.
 
+`GHSA-25mm-r35j-6hgm` (tar) was **fixed, not waived**, on 2026-12-02: the root `pnpm.overrides`
+moves `tar` to 8.0.5, the advisory is satisfied, and both the waiver and its row were removed. The override is
+safe here because `tar` reaches the tree only through `@vercel/nft` (build tracing), which the console and site
+builds exercise and both still build. `GHSA-qxr8-q827-836c` (glob) was fixed the same way on 2026-12-01.
+
+### 9.0.1a Active SCA waivers
+
+Every entry needs a linked issue (`#1077`) and an expiry date. The expiry is the same date the CI gate enforces in
+`osv-scanner.toml` (`ignoreUntil`); keep the two in step, because past that date `osv-scan` reports the advisory again
+and `ci-gate-security` blocks. Re-check on expiry; do not extend silently.
+
+`infra/scripts/check-osv-waivers.py` (run by `make repo-guards` and by the CI `repo-guards` job) enforces the record
+mechanically, in both directions: it fails when an id is in `osv-scanner.toml` and not in this table, when an id is
+here and no longer ignored, when a row's date disagrees with its `ignoreUntil`, and when any waiver expires within
+**21 days** (three working weeks: long enough for a dependency PR to be reviewed and merged or for the re-waive
+decision to be taken, short enough that the alarm is still an alarm). The whole point is that the 21-day window turns
+the expiry cliff into a planned task: on the expiry date itself `ci-gate-security` starts failing every mergeable PR,
+including ones with nothing to do with dependencies, because the gate is aggregate.
+
+Renewal is an edit, not code: re-audit the advisory as its `reason` describes, then set the same new date in
+`osv-scanner.toml` (`ignoreUntil`) and in that row's `Expires` cell. Closing the waiver — the correct outcome when the
+dependency has moved past the advisory — means deleting both entries, which the parity check requires.
+
+**Last re-audit: 2026-11-17**, with `osv-scanner` 2.3.8 against the committed `pnpm-lock.yaml`. Every advisory
+recorded at that audit still fires (the scan prints each one as a filtered advisory), so all six dates then recorded
+moved to 2027-03-01 — one quarter, the shortest interval that covers a release cycle for conditions only upstream can
+change. A later re-audit on 2026-12-06 added the `vue-i18n` waiver below, so the six-entry count here describes the
+2026-11-17 set, not the current record.
+`GHSA-gcqx-w48m-w2h4` (deepmerge) was **closed, not renewed**: GitHub withdrew it on 2026-11-16
+(`api.osv.dev/v1/vulns/GHSA-gcqx-w48m-w2h4` reports `withdrawn: 2026-11-16T18:55:38Z`), so the scanner no longer
+reports it and the ignore had become a suppression that suppressed nothing. The new guard is what surfaced that: the
+scanner reported the entry as an unused ignore while the table still recorded it.
+
+`GHSA-fc5q-39xc-vjpf` (picomatch) was **closed** on 2026-12-01 for the same reason: `osv-scanner` reported the entry
+as an unused ignore against the current lock, so both the waiver and its row were removed. This is the exit the
+section already prescribes for a suppression that suppresses nothing.
+
+| Advisory | Package | Severity | Reachability | Disposition | Expires |
+| --- | --- | --- | --- | --- | --- |
+| GHSA-mrhx-c7xc-m3w5 (memory exhaustion) | `zod` 3.25.76 | High | Build only, via `docus → @nuxt/content` | Patched `zod` is `>=4.6.6`; `@nuxt/content` 3.x pins zod 3. Adoption requires a `docus`/`@nuxt/content` major. Not reachable at runtime: the public site is static output and has no request-time validation path. | 2027-03-01 |
+| GHSA-f3x9-2chm-73c8 (encoded slash in the request path) | `nuxt`, `@nuxt/nitro-server` 4.6.4 | Medium | Runtime, in the Console Nitro server artifact; no hosted Console (ADR-0088) | 4.x fixed upstream in 4.6.4; this lock resolves 4.6.4. OSV still matches via its open-ended 3.x range (`introduced >= 3.0.0`, no `fixed` event), which this repository does not use. Tracked in #1238. | 2027-03-01 |
+| GHSA-96x6-fvhx-49hg (unhandled server-render error exposes message and data) | `nuxt` 4.6.4 | Medium | Runtime, in the Console Nitro server artifact; no hosted Console (ADR-0088) | 4.x fixed upstream in 4.6.4; this lock resolves 4.6.4. OSV still matches via its open-ended 3.x range (`introduced >= 3.0.0`, no `fixed` event), which this repository does not use. Tracked in #1238. | 2027-03-01 |
+| GHSA-hf59-9xwc-2g4p (colliding island props share one `/__nuxt_island` path) | `nuxt`, `@nuxt/nitro-server` 4.6.4 | Low | Runtime, in the Console Nitro server artifact; no hosted Console (ADR-0088) | 4.x fixed upstream in 4.6.4; this lock resolves 4.6.4. OSV still matches via its open-ended 3.x range (`introduced >= 3.21.6`, no `fixed` event), which this repository does not use. Tracked in #1238. | 2027-03-01 |
+| GHSA-vjh5-4x84-xrqp (case-variant paths skip server-side route rules) | `nuxt`, `@nuxt/nitro-server` 4.6.4 | Medium | Runtime, in the Console Nitro server artifact; no hosted Console (ADR-0088) | 4.x fixed upstream in 4.6.2; this lock resolves 4.6.4. OSV still matches via its open-ended 3.x range (`introduced >= 3.0.0`, no `fixed` event), which this repository does not use. Introduced by #1029, the PR that added this filter. | 2027-03-01 |
+| GHSA-mp7h-j8pr-w35w (prototype pollution via the `locale` argument of `mergeLocaleMessage`, `mergeDateTimeFormat` and `mergeNumberFormat`) | `vue-i18n` 11.4.22 | High | Never imported by the site; absent from the deployed `site/.output/public` artifact | 11.4.14 fixes the 9.x line and this lock resolves 11.4.22; OSV still matches via its open-ended `introduced: 7.0.0` range with no `fixed` event, the range defect this waiver records. Version-based waiver, not build-time-only. Tracked in #1077. | 2027-03-01 |
+
+The Nuxt rows and the `vue-i18n` row are enforced, not only dated: `IgnoredVulns` is advisory-scoped, so each entry
+would suppress its advisory for a version range the repository does not use. `infra/scripts/check-osv-waiver-floor.py`
+(run by `make repo-guards`) fails when `pnpm-lock.yaml` resolves below the fix a waiver cites — 4.6.4 for `nuxt` and
+`@nuxt/nitro-server`, 11.4.14 for `vue-i18n` — checked per package so one cannot mask the other. A package absent from
+the lock has nothing to waive and is reported, not failed.
+
+`glob` (GHSA-3g3m-2fjr-6pw4) is **fixed**, not waived: `pnpm.overrides` in the root `package.json` pins
+`>=14.0.2` (resolves to 14.0.3), and the site and console builds are verified against it.
+
+`minimatch` (GHSA-g3hv-75wg-m249) is **fixed**, not waived: the scoped `pnpm.overrides` entry
+`"minimatch@>=7.0.0 <11.0.1": ">=11.0.1"` moves every importer inside the advisory range to minimatch 11.0.4. The
+only remaining copy is `5.1.9`, reached through `archiver → readdir-glob`, which is below the advisory's
+`introduced: 7.0.0` range and therefore not affected. The version scoping is what makes this safe: the earlier
+`makeRe` module-export breakage came from forcing an out-of-range major onto every importer, and
+`eslint-plugin-import-x` 4.18.0 (pinned by the same overrides block) now declares no `minimatch` dependency at all. The
+site build is verified against this resolution; if a future lockfile reintroduces minimatch `>=7.0.0 <11.0.1`,
+`osv-scan` must fail.
+
+`node-forge` (GHSA-6889-vf6x-f3g5, GHSA-6cv4-p8m7-4r25, GHSA-j8rw-jp99-435v, GHSA-w4xr-hqv8-ch44) is **fixed**, not
+waived: `pnpm.overrides` raises the floor to `>=1.4.3 <2`, which resolves 1.4.3 for the only importer,
+`node-forge <- listhen <- nitropack <- @nuxt/nitro-server`. Three of the four advisories are Moderate and one is Low;
+all four are fixed in 1.4.3. The package is not in the built Nitro output at all, so no deployed artifact carries it,
+and `node-forge` 1.4.3 declares no dependencies of its own, so the bump widens nothing transitively.
+
 ### 9.0.2 SAST remediation thresholds (OSPS-VM-06.01–06.02)
 
 | Tool | Block merge when | Suppressions |
@@ -412,7 +491,7 @@ Also extend golangci-lint paths for new Go services (see [AGENTS.md](../AGENTS.m
 | golangci-lint | Lint errors on touched Go packages | No blanket disables |
 | gitleaks | Any secret match | Never suppress without rotation |
 
-All PRs run at least one automated test suite (`ci-gate-go` / `ci-gate-python` / `ci-gate-web`); see [TESTING_STRATEGY.md](./TESTING_STRATEGY.md) and [CONTRIBUTING.md](../CONTRIBUTING.md#required-ci-checks).
+All PRs run at least one automated test suite (`ci-gate-go` / `ci-gate-python` / `ci-gate-site`); see [TESTING_STRATEGY.md](./TESTING_STRATEGY.md) and [CONTRIBUTING.md](../CONTRIBUTING.md#required-ci-checks).
 
 - OSV Scanner (replaces separate `govulncheck` in CI)
 - `golangci-lint` on `./services/auth/...` and `./services/proxy/...` (hard gate)
@@ -455,11 +534,16 @@ All PRs run at least one automated test suite (`ci-gate-go` / `ci-gate-python` /
 
 Recommended baseline images:
 
+> This list is **policy, not the record**. It has drifted from the tree before (it names `golang:1.21` and
+> `distroless`, neither of which is used). The digests actually pinned by every `FROM` are in
+> [`quality/base-images.md`](quality/base-images.md); where the two disagree, that file describes what ships and this
+> list is the thing to correct.
+
 - Go build: `golang:1.21` (builder stage)
 - Go runtime: `gcr.io/distroless/static-debian11` (runtime stage)
 - Python runtime: `python:3.11-slim` (or distroless python if feasible)
-- Node build: `node:18-alpine` (build stage)
-- Node runtime (dashboard): `node:18-alpine` or Next.js recommended runtime
+- Node build: `node:22-alpine` (build stage; matches `.nvmrc`)
+- Node runtime (Console): `node:22-alpine` with the Nuxt/Nitro node-server output
 
 Rules:
 

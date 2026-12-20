@@ -67,7 +67,7 @@ Align with [engineering/CODING_STANDARDS.md](engineering/CODING_STANDARDS.md) wh
 
 ## Developer Certificate of Origin (DCO)
 
-Every commit must include a **Signed-off-by** line asserting you have the right to contribute under the project license ([MIT](LICENSE)). This satisfies [Developer Certificate of Origin](https://developercertificate.org/) requirements (OpenSSF OSPS-LE-01.01).
+Every commit must include a **Signed-off-by** line asserting you have the right to contribute under the project license ([Apache-2.0](LICENSE)). This satisfies [Developer Certificate of Origin](https://developercertificate.org/) requirements (OpenSSF OSPS-LE-01.01).
 
 Add to each commit message:
 
@@ -78,6 +78,14 @@ Signed-off-by: Your Name <your.email@example.com>
 Use the same name and email as your Git author. For squash merges, ensure the final commit includes `Signed-off-by` (GitHub preserves it from the PR branch when present on commits).
 
 CI enforces sign-off on pull requests via the `repo-guards` job ([`.github/scripts/check-dco-signoff.sh`](.github/scripts/check-dco-signoff.sh)). Automation commits from `github-actions[bot]`, `dependabot[bot]`, and `ibex-harness-benchmark[bot]` are exempt. Release-please commits must include `Signed-off-by` via [`version-release.config.json`](version-release.config.json) `signoff`.
+
+**What the gate checks, and what it does not.** CI verifies that a `Signed-off-by` trailer is
+present on each non-bot commit in the pull request. It does not compare the sign-off identity
+to the commit author, and it inspects the branch commits rather than the squash commit GitHub
+creates, so a sign-off can be present on every branch commit and absent from the commit that
+lands on `main`. The second case has happened here once. Reviewers must read the commit message GitHub will use -- the
+merge box's squash-message field, which is editable before the merge -- and confirm the
+trailer is there; the gate cannot see it for them.
 
 ### DCO FAQ
 
@@ -126,14 +134,16 @@ Every PR must pass these **branch protection** status checks (stable gate names;
 |-------|---------|
 | `ci-gate-repo` | Fast repo checks: layout, shellcheck, markdownlint, compose (when infra changes), go-mod-tidy/license (when Go changes) |
 | `ci-gate-go` | Go/proto lint, tests, smokes, coverage, govulncheck (auto-passes when no Go changes) |
-| `ci-gate-python` | Embedder + mcp-memory pytest/coverage (auto-passes when no Python service changes) |
-| `ci-gate-web` | Public site build, lint, typecheck, claims, links, redirects, and browser checks (stable legacy gate name; auto-passes when no site changes) |
+| `ci-gate-python` | Python unit, contract, coverage, and path-filtered integration checks for changed services (auto-passes when no Python service changes) |
+| `ci-gate-site` | Public site build, lint, typecheck, claims, links, redirects, and browser checks (auto-passes when no site changes) |
 | `ci-gate-security` | Trivy, OSV, bandit, hadolint (auto-passes when no Go/site/deps changes) |
 | `ci-gate-semgrep` | IBEX Semgrep rules (auto-passes when no Go/site changes) |
 | `gitleaks` | Secret scan (always runs) |
 | `semantic-pr-title` | Conventional PR title format |
 
-Path-filtered jobs (Go smokes, `site-build`, `trivy`, etc.) may be **skipped** on docs-only or single-area PRs; gate jobs still run and pass. Cross-cutting changes (`.github/workflows/**`, lockfiles) trigger the full matrix.
+Path-filtered jobs (Go smokes, `site-build`, `trivy`, etc.) may be **skipped** on docs-only or single-area PRs; gate jobs still run and pass. Cross-cutting changes (`.github/workflows/**`, lockfiles) trigger every PR-gated job; the main/nightly-only jobs still skip on PRs.
+
+**PR vs full matrix.** PRs run the fast, path-filtered checks for the areas they touch: unit, contract, coverage, changed-area integration, and security scans. The full-stack and rare checks run on every push to `main` and on the nightly schedule (03:00 UTC): `go-fuzz`, `e2e-smoke-p3-memory`, `e2e-smoke-p35`, `verify-phase25`, `memory-security-integration`, `security-integration-p35`, `worker-integration`, `relay-integration`, `mcp-operator-integration`, and `idempotency-conformance`. To run the full matrix on a branch, use **Actions → CI → Run workflow** with `force_full=true`.
 
 **Also run on many PRs (not merge-blocking):** `CodeQL`, `semgrep`, `dependency-review` (deps/lockfile PRs), individual job names under gates.
 
@@ -159,7 +169,7 @@ Re-apply the policy after org migration or repo transfer:
 bash .github/scripts/configure-fork-pr-ci-policy.sh Rick1330/ibex-harness first_time_contributors_new_to_github
 ```
 
-`pull_request_target` workflows (`label-pr`, `semantic-pr-title`) run without approval; they use read-only base-branch context.
+`pull_request_target` workflows (`label-pr`) run without approval; they use read-only base-branch context. `semantic-pr-title` runs on `pull_request`, so on a first-time contributor's fork PR it waits for the same workflow approval as any other `pull_request` workflow, and its title failure is reported only after approval.
 
 ## PR labels (auto-labeler)
 
@@ -232,11 +242,11 @@ pnpm site:check
 pnpm --filter site exec playwright install chromium
 pnpm --filter site test:e2e
 
-# Phase 1.5 public site smoke (production default; override with IBEX_SITE_URL)
+# Public site smoke (production default; override with IBEX_SITE_URL)
 make verify-phase15
 # IBEX_SITE_URL=http://localhost:3000 make verify-phase15   # local production preview
 
-# Phase 2.5 exit gate (packages + Python; add IBEX_VERIFY_PHASE25_E2E=1 for live multi-service)
+# Cross-service verification gate (packages + Python; add IBEX_VERIFY_PHASE25_E2E=1 for live multi-service)
 make verify-phase25
 make coverage-gate
 ```
@@ -271,7 +281,7 @@ go test -tags=integration ./packages/... ./services/auth/... ./services/proxy/..
 POSTGRES_TEST_DSN=postgres://ibex:ibex@localhost:5433/ibex_test?sslmode=disable make coverage-report
 ```
 
-CI runs tests on every PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`ci-gate-go` always runs; `go-race` and `go-fuzz` run when the workflow detects Go changes via `run_go`). The PR template **Testing** section must list what you ran.
+CI runs tests on every PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`ci-gate-go` always runs; path-filtered Go jobs run when the detector sets `run_go`). Full-stack E2E, fuzz, and cross-service integration run on `main` and on the nightly schedule. The PR template **Testing** section must list what you ran.
 
 ## Linting and static analysis
 
@@ -284,7 +294,7 @@ We treat compiler and linter warnings as defects. Merge-blocking and advisory to
 | Semgrep (`.semgrep/rules/`) | Custom security rules | `ci-gate-semgrep` / PR |
 | CodeQL | Go, Python, JavaScript | [`codeql.yml`](.github/workflows/codeql.yml) |
 | `ruff` / `bandit` | Python (when present) | `ci-gate-security` |
-| ESLint / TypeScript | Dashboard and site | `ci-gate-web` |
+| ESLint / TypeScript | Dashboard and site | `ci-gate-site` |
 | `markdownlint-cli2` | Handwritten `*.md` / `*.mdc` (see exclusions below) | `ci-gate-repo` |
 | `govulncheck`, Trivy, OSV | Dependencies | `ci-gate-go` / `ci-gate-security` |
 

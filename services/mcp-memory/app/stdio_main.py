@@ -35,6 +35,7 @@ def build_stdio_runtime(settings: Settings) -> _StdioRuntime:
             base_url=settings.memory_http_url,
             timeout_seconds=settings.memory_timeout_ms / 1000.0,
         )
+    settings.warn_if_env_defaulted(logger)
     limiter = build_mcp_rate_limiter(
         redis_url=settings.redis_url,
         default_rpm=settings.rate_limit_rpm,
@@ -43,7 +44,13 @@ def build_stdio_runtime(settings: Settings) -> _StdioRuntime:
     verifier: AgentVerifier = GRPCAgentVerifier(
         settings.auth_grpc_addr,
         timeout_seconds=settings.auth_timeout_ms / 1000.0,
+        ca_file=settings.auth_grpc_ca_file,
     )
+    # False positive: both MCP services define a top-level `app.server` module, and a
+    # repo-root analysis resolves this import to the operator service's class, which
+    # takes `enforcer` and has no `audit`. This service's class takes exactly `audit`,
+    # `memory_client`, `agent_verifier` and `rate_limiter`.
+    # pylint: disable=no-value-for-parameter,unexpected-keyword-arg
     mcp = build_mcp_server(
         McpServerWiring(
             audit=audit,
@@ -52,6 +59,7 @@ def build_stdio_runtime(settings: Settings) -> _StdioRuntime:
             rate_limiter=limiter,
         )
     )
+    # pylint: enable=no-value-for-parameter,unexpected-keyword-arg
     return _StdioRuntime(
         mcp=mcp,
         audit=audit,

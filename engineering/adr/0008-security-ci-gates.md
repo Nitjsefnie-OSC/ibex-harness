@@ -10,6 +10,10 @@ authors: "IBEX Harness team"
 ::decision-banner{status="Accepted" date="2026-06-02" id="0008"}
 ::
 
+> **Revision note (2026-11-01):** the public-site aggregate check and path-filter output were renamed from the historical `ci-gate-web`/`run_web` names to `ci-gate-site`/`run_site`; scope and enforcement are unchanged. The decision text below uses the current names.
+>
+> **Revision note (2026-11-01, CI tiers):** PRs keep the fast path-filtered unit, contract, coverage, build, and security scans. Full-stack E2E, fuzz, and cross-service integration run on every push to `main` and on the nightly schedule; `ci-gate-nightly` aggregates them. This changes cadence, not the required PR check names.
+
 # ADR-0008: Security scanning and CI quality gates
 
 - **Status:** Accepted
@@ -63,7 +67,7 @@ GitHub **Default** CodeQL setup conflicts with the advanced `.github/workflows/c
 ### Dependabot
 
 - Active: `github-actions`, `gomod` at `/`
-- Deferred (documented in `.github/dependabot.yml`): `pip` (`/services/memory`), `npm` (`/services/dashboard`)
+- Deferred (documented in `.github/dependabot.yml`): `pip` (`/services/memory`)
 
 ### Branch protection
 
@@ -74,7 +78,7 @@ GitHub **Default** CodeQL setup conflicts with the advanced `.github/workflows/c
 | `ci-gate-repo` | `repo-guards`, `shellcheck`, `markdownlint`, `compose-validate`, `go-mod-tidy`, `license-check` |
 | `ci-gate-go` | Buf/proto, Go smokes, `go-services`, `golangci-lint`, `coverage`, `govulncheck` |
 | `ci-gate-python` | `embedder-test`, `embedder-coverage` |
-| `ci-gate-web` | `site-build` |
+| `ci-gate-site` | `site-build` |
 | `ci-gate-security` | `trivy`, `osv-scan`, `bandit`, `hadolint` |
 | `ci-gate-semgrep` | IBEX custom Semgrep rules |
 | `gitleaks` | Secret scan (always runs — secrets can appear in any path) |
@@ -100,28 +104,30 @@ Heavy jobs run only when their area changed. Filter definitions live in [`.githu
 | --- | --- | --- |
 | `go` | `services/**`, `packages/**`, `go.mod`, migrations, `.golangci.yml` | `run_go`, `run_security`, `run_docker` |
 | `python` | `services/**/app/**`, `services/**/tests/**`, Python lockfiles | `run_python`, `run_security` |
-| `web` | `site/**`, `engineering/**`, pnpm/turbo root files | `run_web`, `run_security` |
+| `site` | `site/**`, `engineering/**`, pnpm/turbo root files | `run_site`, `run_security` |
 | `proto` | `packages/proto/**` | (included in `go` via shared paths) |
 | `docker` | Dockerfiles, `.hadolint.yaml` | `run_docker`, `run_security` |
 | `workflows` | `.github/workflows/**`, actions, scripts | **`full`** → all areas |
-| `deps` | `go.mod`, `go.sum`, `pnpm-lock.yaml` | **`full`** + `run_security` |
+| `deps` | `go.mod`, `go.sum`, `osv-scanner.toml`, `pnpm-lock.yaml` | **`full`** + `run_security` |
 | `compose` | `infra/compose/**` | `run_compose` |
 | `benchmarks` | `benchmarks/**`, `site/public/benchmarks/**`, `benchmark.yml`, `services/auth/**`, `services/proxy/**`, `go.mod`, `go.sum` | `benchmark.yml` workflow trigger |
 | `docs` | `**/*.md`, `**/*.mdx` | fast `markdownlint` only |
 
-**Cross-cutting rule:** `workflows` or `deps` changes set `full=true` and run Go, site, and security scans. `workflow_dispatch` with `force_full: true` (nightly, manual) runs the full matrix.
+`osv-scanner.toml` sits in `deps` because osv-scanner reads the ignore policy from the working directory, so the scan's result depends on a file that must trigger the scan.
+
+**Cross-cutting rule:** `workflows` or `deps` changes set `full=true` and run every PR-gated job (Go, site, console, security). The main/nightly-only jobs still skip on PRs. `workflow_dispatch` with `force_full: true` (manual) runs the full matrix; an ordinary manual run keeps path filtering. `main` pushes and the 03:00 UTC schedule run the full matrix.
 
 **Sibling workflows:**
 
 | Workflow | PR behavior |
 | --- | --- |
 | `codeql.yml` | Runs when `run_go` or `run_security`; weekly schedule is full Go analysis |
-| `semgrep.yml` | Runs when `run_go` or `run_web` |
+| `semgrep.yml` | Runs when `run_go` or `run_site` |
 | `dependency-review.yml` | Runs when `deps` or `run_security` |
 | `sbom.yml` | **No PR trigger** — `push: main` + weekly schedule only |
 | `docker-publish.yml` | `workflow_run` after CI on main skips publish when neither `run_docker` nor `run_go` |
 
-**Safety net (no missed coverage):** `nightly.yml` dispatches full `ci.yml` with `force_full: true` (Sun 03:00 UTC); CodeQL and Scorecard weekly schedules; any `.github/workflows/**` change forces full PR CI.
+**Safety net (no missed coverage):** `ci.yml` runs the full matrix on every push to `main` and daily at 03:00 UTC; `workflow_dispatch` with `force_full: true` runs it on demand. CodeQL and Scorecard run on their weekly schedules; any `.github/workflows/**` change forces every PR-gated job, while the main/nightly-only jobs still skip on PRs.
 
 **Validation matrix** (run after merge or on a dry-run PR branch):
 

@@ -10,8 +10,8 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, replace
+from typing import Literal, cast
 from uuid import UUID
 
 from app.budget import (
@@ -29,9 +29,8 @@ from app.config import ContextSettings
 from app.estimate import estimate_tokens
 from app.formatter import ContextFormatter, FormatRequest, FormattedContext
 from app.packer import BUCKET_SIZE, ContextPacker, PackedMemories, ScoredMemory
-from app.pipeline import _dedupe_hits
+from app.pipeline import score_retrieval_hits
 from app.retrieval import ParallelRetriever, RetrievalRequest, RetrievalResult
-from app.scoring import score_hits
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +173,7 @@ class ContextAssembler:
     async def assemble(self, request: AssembleRequest) -> AssemblyResult:
         """Run the full assembly pipeline and classify L0–L2."""
         started = time.perf_counter()
+        request = _with_memory_cap(request, self._settings.max_memories)
         messages = list(request.recent_messages)
         retrieval = await self._retrieve(request, messages)
         level, intentional_skip = _classify_degradation(retrieval, request.options)
@@ -297,6 +297,25 @@ class ContextAssembler:
         )
 
 
+def _with_memory_cap(request: AssembleRequest, default_cap: int) -> AssembleRequest:
+    """Apply ``IBEX_CONTEXT_MAX_MEMORIES`` when the request sets no cap."""
+    # A request-level ``max_memories`` (1..MAX_ASSEMBLY_OPTION_MEMORIES) always
+    # wins. ``0`` from the request means "no request preference", so the
+    # configured server cap applies; a configured cap of ``0`` keeps assembly
+    # unlimited.
+    if request.options.max_memories > 0 or default_cap <= 0:
+        return request
+    # ``dataclasses.replace`` is typed as returning ``DataclassInstance``; the
+    # cast restores the concrete request type for callers and static analysis.
+    return cast(
+        "AssembleRequest",
+        replace(
+            request,
+            options=replace(request.options, max_memories=default_cap),
+        ),
+    )
+
+
 def _score_candidates(
     retrieval: RetrievalResult,
     options: AssemblyOptions,
@@ -306,8 +325,9 @@ def _score_candidates(
     if level == "L2":
         scored: list[ScoredMemory] = []
     else:
-        merged = _dedupe_hits(retrieval.hot_memories + retrieval.cold_memories)
-        scored = score_hits(merged)
+        scored = score_retrieval_hits(
+            retrieval.hot_memories + retrieval.cold_memories
+        )
         if options.max_memories > 0:
             scored = scored[: options.max_memories]
     return scored, _elapsed_ms(t_rank)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	migratepg "github.com/Rick1330/ibex-harness/infra/migrations/postgres"
+	"github.com/Rick1330/ibex-harness/infra/testing/testutil"
 	"github.com/Rick1330/ibex-harness/packages/modelpolicy"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -56,6 +57,7 @@ func resetSchema(t *testing.T, db *sql.DB) {
 	_, _ = db.ExecContext(ctx, `DROP SCHEMA IF EXISTS ibex_billing CASCADE`)
 	_, _ = db.ExecContext(ctx, `DROP SCHEMA IF EXISTS ibex_core CASCADE`)
 	_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS schema_migrations`)
+	testutil.ResetCapabilityRoles(ctx, db)
 	_, _ = db.ExecContext(ctx, `DROP ROLE IF EXISTS ibex_app`)
 }
 
@@ -65,9 +67,6 @@ func withServiceAccount(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error)
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.is_service_account', 'true', true)`); err != nil {
-		return err
-	}
 	if err := fn(tx); err != nil {
 		return err
 	}

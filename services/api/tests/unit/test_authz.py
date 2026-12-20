@@ -90,7 +90,13 @@ async def test_operator_legal_hold_role_session_closes_before_step_up() -> None:
     enforce.assert_awaited_once()
     action = enforce.await_args.kwargs["action"]
     assert action.required_permission == LEGAL_HOLD_MANAGE
-    assert action.session_id == "session-1"
+    # The proof binds to the verified operator session, which the dependency
+    # hands to enforce_step_up as the token id; the request carries the session
+    # id as a side effect of require_operator_session.
+    bound_token = enforce.await_args.args[1]
+    assert bound_token.token_id == "session-1"
+    assert bound_token.user_id == "user-1"
+    assert bound_token.org_id == operator.org_id
 
 
 @pytest.mark.asyncio
@@ -197,6 +203,19 @@ def test_require_legal_hold_manage_step_up() -> None:
     assert LEGAL_HOLD_MANAGE
 
 
+@pytest.mark.asyncio
+async def test_require_legal_hold_manage_returns_the_token_after_step_up() -> None:
+    """The dependency returns the caller's token once the proof is accepted."""
+    from app.authz import require_legal_hold_manage
+
+    dep = require_legal_hold_manage()
+    token = ValidateResult(org_id=uuid4(), permissions=ADMIN, user_id=str(uuid4()))
+    request = MagicMock()
+    request.state.ibex_step_up_ok = True
+    with patch("app.authz.enforce_step_up", new=AsyncMock()):
+        assert await dep(request=request, token=token) is token
+
+
 def test_assert_operator_permission_gates() -> None:
     from unittest.mock import MagicMock
 
@@ -295,3 +314,75 @@ def test_assert_operator_permission_kill_switches() -> None:
         with pytest.raises(ApiError) as exc:
             assert_operator_permission(settings, perm, perm)
         assert exc.value.code == INSUFFICIENT_PERMISSIONS
+
+
+def test_assert_permission_denies_missing_bit() -> None:
+    from authclient.permissions import TOKEN_CREATE
+
+    from app.authz import assert_permission
+
+    with pytest.raises(ApiError) as exc:
+        assert_permission(0, TOKEN_CREATE)
+    assert exc.value.code == INSUFFICIENT_PERMISSIONS
+    assert_permission(TOKEN_CREATE, TOKEN_CREATE)
+
+
+def test_require_permission_dependency() -> None:
+    from authclient.permissions import BILLING_READ
+
+    from app.authz import require_permission
+
+    dep = require_permission(BILLING_READ)
+    denied = ValidateResult(org_id=uuid4(), permissions=0, user_id=str(uuid4()))
+    with pytest.raises(ApiError) as exc:
+        dep(token=denied)
+    assert exc.value.code == INSUFFICIENT_PERMISSIONS
+
+    allowed = ValidateResult(
+        org_id=uuid4(), permissions=BILLING_READ, user_id=str(uuid4())
+    )
+    assert dep(token=allowed) is allowed
+
+
+def test_require_any_permission_dependency() -> None:
+    from authclient.permissions import TOKEN_CREATE, TOKEN_REVOKE
+
+    from app.authz import require_any_permission
+
+    dep = require_any_permission(TOKEN_CREATE, TOKEN_REVOKE)
+    denied = ValidateResult(org_id=uuid4(), permissions=0, user_id=str(uuid4()))
+    with pytest.raises(ApiError) as exc:
+        dep(token=denied)
+    assert exc.value.code == INSUFFICIENT_PERMISSIONS
+
+    create_only = ValidateResult(
+        org_id=uuid4(), permissions=TOKEN_CREATE, user_id=str(uuid4())
+    )
+    assert dep(token=create_only) is create_only
+
+    revoke_only = ValidateResult(
+        org_id=uuid4(), permissions=TOKEN_REVOKE, user_id=str(uuid4())
+    )
+    assert dep(token=revoke_only) is revoke_only
+
+
+def test_metadata_read_dependency_checks_only_the_bitmap() -> None:
+    """Org-management metadata reads must not consult the operator feature gate.
+
+    ``require_operator_permission`` takes ``request`` first and applies the
+    feature gate; this dependency takes only the token, so re-pointing it at the
+    gated helper fails here instead of silently 503ing the read routes.
+    """
+    from authclient.permissions import OPERATOR_METADATA_READ
+
+    from app.authz import RequireMetadataRead
+
+    dep = RequireMetadataRead.__metadata__[0].dependency
+    allowed = ValidateResult(
+        org_id=uuid4(), permissions=OPERATOR_METADATA_READ, user_id=str(uuid4())
+    )
+    assert dep(token=allowed) is allowed
+
+    with pytest.raises(ApiError) as exc:
+        dep(token=ValidateResult(org_id=uuid4(), permissions=0, user_id=str(uuid4())))
+    assert exc.value.code == INSUFFICIENT_PERMISSIONS

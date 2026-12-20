@@ -8,11 +8,12 @@ from uuid import UUID, uuid4
 import pytest
 from apierror_py import INSUFFICIENT_PERMISSIONS, SERVICE_DEGRADED
 from authclient.permissions import OPERATOR_RAW_READ, SECRET_USE
+from pydantic import SecretStr
 from starlette.applications import Starlette
 from starlette.requests import Request
 
 from app.authz import assert_operator_permission
-from app.config import Settings
+from app.config import Settings, secret_or_none
 from app.errors import ApiError
 from app.session_stub import (
     SESSION_KIND_STEP_UP,
@@ -27,7 +28,9 @@ def _settings(**overrides: object) -> Settings:
         "operator_feature_enabled": True,
         "operator_allow_raw_read": True,
         "operator_allow_secret_use": True,
-        "jwt_hmac_secret": "h" * 32,
+        "jwt_hmac_secret": SecretStr("h" * 32),
+        "auth_lifecycle_token": SecretStr("test-auth-lifecycle-token"),
+        "auth_issue_token": SecretStr("test-auth-issue-token"),
         "jwt_issuer": "ibex-harness",
         "jwt_audience": "ibex-dashboard",
     }
@@ -66,7 +69,7 @@ class StepUpTokenSpec:
 def _step_up_token(settings: Settings, spec: StepUpTokenSpec) -> str:
     return issue_token_opts(
         TokenIssueOpts(
-            secret=settings.jwt_hmac_secret or "h" * 32,
+            secret=secret_or_none(settings.jwt_hmac_secret) or "h" * 32,
             issuer=settings.jwt_issuer,
             audience=settings.jwt_audience,
             org_id=spec.org_id,
@@ -203,6 +206,7 @@ def test_step_up_header_valid_sets_true() -> None:
     [
         "org_mismatch",
         "subject_mismatch",
+        "subject_unset",
         "expired",
         "both_attrs_unset",
     ],
@@ -216,6 +220,11 @@ def test_step_up_header_denies(case: str) -> None:
     elif case == "subject_mismatch":
         token = _step_up_token(settings, StepUpTokenSpec(org))
         req = _step_up_request(settings, token, session_org=org, session_sub="other-user")
+    elif case == "subject_unset":
+        # The org matches but no subject is bound: the proof names nobody to
+        # bind to, so it is refused rather than accepted for any user.
+        token = _step_up_token(settings, StepUpTokenSpec(org))
+        req = _step_up_request(settings, token, session_org=org, session_sub=None)
     elif case == "expired":
         token = _step_up_token(settings, StepUpTokenSpec(org, ttl=-10))
         req = _step_up_request(settings, token)
@@ -259,7 +268,7 @@ async def test_enforce_step_up_rejects_unbound_or_underprivileged_local_tokens(
     )
     raw = issue_token_opts(
         TokenIssueOpts(
-            secret=token_settings.jwt_hmac_secret,
+            secret=secret_or_none(token_settings.jwt_hmac_secret),
             issuer=token_settings.jwt_issuer,
             audience=token_settings.jwt_audience,
             org_id=claims.org_id,
@@ -364,6 +373,8 @@ def test_enforce_step_up_uses_authservice_in_non_development(
             assert exc.value.code == expected_code
     assert consume.await_count == 1
     _rpc, params = consume.await_args.args
+    assert isinstance(_rpc.lifecycle_token, str)
+    assert _rpc.lifecycle_token == "test-auth-lifecycle-token"
     assert params.subject == "user-1"
     assert params.session_id == "sid-1"
     assert params.action == f"operator.permission.{SECRET_USE}"

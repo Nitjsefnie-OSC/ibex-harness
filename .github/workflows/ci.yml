@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       force_full:
@@ -29,7 +31,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -75,8 +77,199 @@ jobs:
       - name: Repo layout guard
         run: bash .github/scripts/check-repo-layout.sh
 
+      - name: Repo layout guard regression tests
+        run: bash .github/scripts/test-check-repo-layout.sh
+
       - name: CI aggregate gate regression tests
         run: bash .github/scripts/test-ci-gate.sh
+
+      - name: Memory benchmark gate regression tests
+        run: bash .github/scripts/test-evaluate-memory-benchmark-gate.sh
+
+      - name: Dotenv parser unit tests
+        run: python3 -m unittest discover -s infra/tests/dotenv -t infra/tests/dotenv -q
+
+      # The C2B probe decides whether a tenant observed an injected candidate or
+      # a proven skip from the operator trace contract. These tests pin that
+      # contract, the leak scan, the Git provenance and the fixed memory adapter
+      # without Docker. Stdlib-only, offline.
+      - name: C2B probe unit tests
+        run: python3 -m unittest discover -s infra/tests/b2_probe -t infra/tests/b2_probe -q
+
+      # A static scan cannot prove which container-cli verbs the shell adapter
+      # reaches; this stubs the CLI on PATH and rejects anything but the fixed
+      # read-only setup and the single exec.
+      - name: C2B probe memory-adapter guard
+        run: bash infra/scripts/test-b2-probe-adapter.sh
+
+      # The documented deployment preflight must refuse a shared network and a
+      # failed inspect before the start; this extracts that block and runs it
+      # against stub engine and make shims so a fail-open edit turns it red.
+      - name: C2B deployment-preflight guard
+        run: bash infra/scripts/test-c2b-preflight.sh
+
+      - name: PR tracking guard regression tests
+        run: bash .github/scripts/test-check-pr-tracking.sh
+
+      - name: CI tiering policy tests
+        run: bash infra/scripts/test-ci-tiering.sh
+      # The benchmark bot's release resolution decides which release tag setup may
+      # trust; a configured tag that disagrees with the SHA pin must fail, not be
+      # skipped. Offline: the download loop is stubbed.
+      - name: Benchmark bot release resolution tests
+        run: bash infra/scripts/test-benchmark-bot-resolve.sh
+      - name: Bundle smoke URL guard tests
+        run: bash infra/scripts/test-bundle-smoke-url.sh
+
+      # The v1 failure step pipes container logs into this job's public output
+      # through infra/scripts/redact_container_logs.py. Nothing exercised that
+      # filter while it lived in a heredoc here: a credential quoted inside a
+      # `message` value passed through, and review found it, no test. Stdlib-only,
+      # offline, ~2 s.
+      - name: Container log redaction tests
+        run: python3 infra/scripts/test_redact_container_logs.py
+
+      # The tag release passes on this verifier's exit code, so a broken guard is
+      # silent unless it is exercised. Bash only: no Python, no path-filter gate.
+      - name: Release image verification guard regression tests
+        run: bash infra/scripts/test_verify_release_images.sh
+
+      # G03: the rule tree and the Alertmanager routing tree are edited independently,
+      # so a severity nothing routes to is silent. Stdlib-only; runs from the repo root.
+      - name: Alert routing coverage guard
+        run: python3 infra/scripts/check-alert-routing.py
+
+      # P2-11: the hand-written schema doc is compared against the Postgres migrations
+      # in both directions, so a table a migration creates cannot stay undocumented and a
+      # documented table cannot survive its migration. Stdlib-only, offline, cheap: it
+      # belongs with the other static guards, before the toolchain-heavy steps below.
+      - name: Database schema doc drift guard
+        run: python3 infra/scripts/check-schema-doc.py
+
+      # P1-04: the dependency matrix drifted across dev, bundle, CI and docs.
+      # This guard makes the canonical ADR-0097 §8 pins mechanical: mutable
+      # pgvector/Redis/ClickHouse tags and wrong digests fail here.
+      - name: Dependency pin guard
+        run: python3 infra/scripts/check-dependency-pins.py
+
+      - name: Dependency pin guard regression tests
+        run: python3 infra/scripts/test_check_dependency_pins.py
+
+      # P0-14 / P1-01: both checkers used to run only from `services/api/tests/unit`,
+      # which is gated on `run_python`, and `engineering/**` matches only the `site`
+      # filter. So a PR that edited a contract record alone — including
+      # `engineering/architecture-v2/contracts/deprecations.json`, the documented way to
+      # record a deprecation — executed neither checker. Running them here makes the
+      # trigger path-independent instead of adding another path to a filter: they are
+      # stdlib-only, offline, and take ~0.1 s each.
+      - name: Contract registry guard
+        run: python3 services/api/scripts/check_contract_registry.py
+
+      - name: Deprecation record guard
+        run: python3 services/api/scripts/check_deprecations.py
+
+      # Both guards were reachable only through `make repo-guards`, which shells
+      # into `infra/scripts/dev-tool.sh`; this job enumerates its steps by hand and
+      # never called them, so a PR could add an unpinned org-GUC store or resolve a
+      # waived package below its floor with neither guard running. They are
+      # stdlib-only, offline, and take ~0.1 s, so they belong here with the other
+      # static guards.
+      - name: Tenant pin guard
+        run: python3 infra/scripts/check-tenant-pin.py
+
+      - name: OSV waiver floor guard
+        run: python3 infra/scripts/check-osv-waiver-floor.py
+
+      - name: OSV waiver floor guard regression tests
+        run: python3 infra/scripts/test_check_osv_waiver_floor.py
+
+      # P1-18: the waiver table in engineering/DEPENDENCIES.md is edited by hand
+      # and nothing compared it to osv-scanner.toml, so picomatch
+      # (GHSA-fc5q-39xc-vjpf) was ignored in CI with no recorded disposition. The
+      # same script fails 21 days before any waiver expires: past that date
+      # ci-gate-security blocks every mergeable PR at once, and nothing warned
+      # beforehand. The steps are duplicated here rather than routed through
+      # `make repo-guards` because this job enumerates its steps by hand.
+      - name: OSV waiver record guard
+        run: python3 infra/scripts/check-osv-waivers.py
+
+      - name: OSV waiver record guard regression tests
+        run: python3 infra/scripts/test_check_osv_waivers.py
+
+      # GAP-001: four surfaces state the status vocabulary and the status of each
+      # capability -- the engineering ledger, site/app/data/ledger.ts, the public
+      # status page, and its docs mirrors -- and nothing compared them, so a
+      # status corrected in one place read as two different claims. The drift was
+      # fixed by hand once; this guard is what prevents its recurrence. It is
+      # stdlib-only, offline, and takes ~0.1 s. The self-test runs beside it
+      # because a guard that cannot fail is not a guard.
+      - name: Status vocabulary guard
+        run: python3 infra/scripts/check-status-vocabulary.py
+
+      - name: Status vocabulary guard regression tests
+        run: python3 infra/scripts/test_check_status_vocabulary.py
+
+      # P2-13: db-seed.sh refuses IBEX_ENV=production and a non-local host before
+      # it reaches psql, and neither refusal had a test. This runs the guards
+      # without a database; the control case stops at a closed port.
+      - name: db-seed refusal guard regression tests
+        run: bash infra/scripts/test-db-seed-refusals.sh
+
+      # G01: the checker fails closed without jsonschema, so it is installed from the
+      # hash-locked requirement file into the interpreter that runs it. Warnings are
+      # reported, not enforced: as of this change 146 published runs are still unrecorded
+      # (65 of them the proxy artifact, which predates the provenance block). Stage 4 flips
+      # that; only problems change the exit code.
+      - name: Set up Python for the reproducibility checker
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Provision hash-locked jsonschema for the reproducibility checker
+        run: |
+          set -euo pipefail
+          python -m venv .cache/ci-jsonschema
+          .cache/ci-jsonschema/bin/python -m pip install --disable-pip-version-check \
+            --no-cache-dir --only-binary :all: --require-hashes \
+            -r .github/requirements/jsonschema.txt
+
+      # The v1 credential and Redis rotation guards were reachable only through
+      # `make repo-guards`, which this job does not call: it enumerates its steps
+      # by hand, so a broken guard stayed green. They need the Compose CLI (no
+      # daemon) and, for the YAML provider path, PyYAML. That parser is a
+      # test-only, hash-locked dependency in its own venv; the interpreter it
+      # installs is the one the guard converts with, and IBEX_TEST_REQUIRE_YAML
+      # turns a missing parser into a failure instead of a skip. Job and check
+      # names are unchanged.
+      - name: Provision hash-locked PyYAML for the v1 guard tests
+        run: |
+          set -euo pipefail
+          python -m venv .cache/ci-pyyaml
+          .cache/ci-pyyaml/bin/python -m pip install --disable-pip-version-check \
+            --no-cache-dir --only-binary :all: --require-hashes \
+            -r .github/requirements/pyyaml.txt
+
+      - name: Security policy path routing guard
+        run: .cache/ci-pyyaml/bin/python .github/scripts/test-security-path-filter.py
+
+      - name: v1 credential and Redis rotation guards
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.cache/ci-pyyaml/bin:$PATH"
+          export IBEX_TEST_REQUIRE_YAML=1
+          bash infra/scripts/test-v1-backup-credentials.sh
+          bash infra/scripts/test-v1-redis-rotation.sh
+
+      - name: W8.5 launcher guards
+        # Enumerated by hand, so an unlisted guard is invisible: the 80-case
+        # launcher suite must run here or a reverted provider proof ships green.
+        # No daemon is needed — the suite stubs the engine and binds loopback.
+        run: |
+          set -euo pipefail
+          bash infra/scripts/test-w85-tenancy-profile.sh
+
+      - name: Reproducibility check on published benchmark artifacts
+        run: .cache/ci-jsonschema/bin/python benchmarks/scripts/check_reproducibility.py
 
       - name: Required CI gate inventory guard
         run: bash .github/scripts/check-required-ci-gates.sh
@@ -85,7 +278,7 @@ jobs:
         run: bash .github/scripts/check-p6-bootstrap.sh
 
       - name: Set up Helm 3 for chart regression checks
-        uses: Azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        uses: Azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.22.0
 
@@ -102,6 +295,37 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash .github/scripts/validate-action-pins.sh
+
+      # The licence boundary has to be machine-readable, but a per-file header sweep touches
+      # every source file and collides with every open branch. The map is the same boundary
+      # expressed once, and this guard fails when a tracked file is not covered by it or when
+      # a rule stops matching anything.
+      - name: SPDX licence map is complete
+        run: python3 infra/scripts/check-license-map.py
+
+      # The map decides whether CI passes on a licensing boundary, so it carries its own
+      # regression tests: an uncovered file, a dead rule, and a map with no rules must all fail.
+      - name: SPDX licence map regression tests
+        run: python3 infra/scripts/test_check_license_map.py
+
+      # CI exempts `dependabot[bot]` in two places for two reasons: benchmark collection
+      # cannot receive the bot App secrets, and the PR title check cannot accept a
+      # machine-generated capitalised subject. Both are logic, so both carry cases.
+      - name: CI actor guard regression tests
+        run: bash infra/scripts/test-ci-actor-guards.sh
+
+      # The notice inventory is generated, and a stale one is a wrong legal record. It lives
+      # here rather than in go-mod-tidy because that job only runs when a Go path changes,
+      # so a notices-only edit -- or a dependency bump outside go.mod -- would skip it.
+      #
+      # The toolchain is pinned to go.mod because the inventory is derived from the resolved
+      # module graph: the runner's preinstalled Go resolves a different set, which reads as
+      # generator drift and fails a tree that is correct.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Verify THIRD-PARTY-NOTICES.md is current
+        run: bash infra/scripts/generate-third-party-notices.sh --check
 
       - name: Require DCO Signed-off-by on PR commits
         if: github.event_name == 'pull_request'
@@ -126,7 +350,7 @@ jobs:
     outputs:
       go: ${{ steps.detect.outputs.go }}
       python: ${{ steps.detect.outputs.python }}
-      web: ${{ steps.detect.outputs.web }}
+      site: ${{ steps.detect.outputs.site }}
       console: ${{ steps.detect.outputs.console }}
       proto: ${{ steps.detect.outputs.proto }}
       docker: ${{ steps.detect.outputs.docker }}
@@ -135,15 +359,17 @@ jobs:
       benchmarks: ${{ steps.detect.outputs.benchmarks }}
       docs: ${{ steps.detect.outputs.docs }}
       compose: ${{ steps.detect.outputs.compose }}
+      v1: ${{ steps.detect.outputs.v1 }}
       memory: ${{ steps.detect.outputs.memory }}
       full: ${{ steps.detect.outputs.full }}
       run_go: ${{ steps.detect.outputs.run_go }}
       run_python: ${{ steps.detect.outputs.run_python }}
-      run_web: ${{ steps.detect.outputs.run_web }}
+      run_site: ${{ steps.detect.outputs.run_site }}
       run_console: ${{ steps.detect.outputs.run_console }}
       run_security: ${{ steps.detect.outputs.run_security }}
       run_docker: ${{ steps.detect.outputs.run_docker }}
       run_compose: ${{ steps.detect.outputs.run_compose }}
+      run_v1: ${{ steps.detect.outputs.run_v1 }}
       run_memory: ${{ steps.detect.outputs.run_memory }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,7 +380,7 @@ jobs:
         uses: ./.github/actions/detect-changes
         with:
           fetch-depth: ${{ github.event_name == 'push' && '2' || '0' }}
-          force-full: ${{ github.event_name == 'workflow_dispatch' && inputs.force_full == true }}
+          force-full: ${{ github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.force_full == true) }}
 
   markdown:
     name: markdownlint
@@ -163,7 +389,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -185,7 +411,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -197,7 +423,7 @@ jobs:
       # Full-repo scan: gitleaks-action uses $BASE^..$HEAD, which fails when BASE is the root commit.
       - name: Install gitleaks
         run: |
-          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz \
+          curl --proto '=https' --tlsv1.2 --proto-redir '=https' -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz \
             | tar -xz -C /usr/local/bin gitleaks
           gitleaks version
 
@@ -213,14 +439,14 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-buf
@@ -232,6 +458,7 @@ jobs:
           go mod tidy
           git diff --exit-code go.mod go.sum
 
+
   capability-catalog-freshness:
     name: capability-catalog-freshness
     needs: changes
@@ -241,14 +468,14 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Fail if model_capabilities.v1.json drifts from Go catalog
@@ -264,7 +491,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -277,6 +504,32 @@ jobs:
           sudo apt-get install -y shellcheck
           find .github/scripts infra/scripts -name '*.sh' -print0 | xargs -0 shellcheck -S error
 
+  # G03: the SLO rule tier had no CI gate at all. slo-rules-check.sh needs promtool >= 2.x
+  # (it falls back to the digest-pinned Prometheus image from the observability compose
+  # file through docker, which ubuntu-latest provides) and a Go toolchain for its bucket
+  # label check. It exits 2 when it cannot run, so this job fails rather than skipping.
+  # It is deliberately always-run: a path filter here would silently disable the gate on
+  # the PRs that need it, and the check is cheap next to the Go test matrix.
+  slo-rules-check:
+    name: slo-rules-check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Prometheus rule, routing, and synthetic burn gate
+        run: bash infra/scripts/slo-rules-check.sh
+
   buf-lint:
     name: buf-lint
     needs: [changes, repo-guards]
@@ -286,7 +539,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -304,12 +557,11 @@ jobs:
     needs: [changes, buf-lint]
     if: needs.changes.outputs.run_go == 'true'
     runs-on: ubuntu-latest
-    continue-on-error: true
     permissions:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -318,15 +570,92 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-buf
-      - name: buf breaking (informational)
+      # P0-12: this is a gate, not a report. A break fails the job, and the job is a
+      # child of ci-gate-go, so it cannot be merged past.
+      #
+      # The step body had no `set -euo pipefail`, so a failed baseline fetch was
+      # indistinguishable from a real absence: `git cat-file -e FETCH_HEAD:...` failed on
+      # the stale FETCH_HEAD, the `else` branch printed "no proto baseline on main yet",
+      # and the step exited 0. A blocking gate reported success without comparing.
+      #
+      # The fix separates the two cases instead of tolerating both:
+      #   1. a failed fetch is a failed gate (`set -e` on `git fetch`), so a network,
+      #      auth, or missing-branch error fails the job and can be re-run;
+      #   2. FETCH_HEAD must resolve to a commit before it is trusted as a baseline; if it
+      #      does not, the step fails closed rather than skipping;
+      #   3. only then is an absent `packages/proto/buf.yaml` read as the legitimate
+      #      first-run case (a base ref that predates the proto directory), which is now
+      #      provable from the two checks above rather than assumed. `main` carries the
+      #      file today, so this branch is dormant until a base ref lacks it.
+      # On a push to main the base is main itself, so that run compares the tree against
+      # itself; the pull_request run is the enforcing one.
+      - name: buf breaking (blocking gate)
         working-directory: packages/proto
         run: |
-          git fetch origin main --depth=1
+          set -euo pipefail
+          head_sha="$(git rev-parse --verify HEAD)"
+          # A FETCH_HEAD left by the checkout would make the baseline check below read
+          # stale data, so it is removed first: after this line, a baseline that resolves
+          # is one this step fetched.
+          rm -f "$(git rev-parse --git-path FETCH_HEAD)"
+          if ! git fetch --no-tags origin main --depth=1; then
+            echo "buf breaking: fetching the main baseline failed; refusing to pass without comparing" >&2
+            exit 1
+          fi
+          if ! baseline_sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"; then
+            echo "buf breaking: FETCH_HEAD does not resolve to a commit; refusing to pass without a baseline" >&2
+            exit 1
+          fi
+          echo "buf breaking: baseline ${baseline_sha}, head ${head_sha}"
           if git cat-file -e "FETCH_HEAD:packages/proto/buf.yaml" 2>/dev/null; then
             buf breaking --against "https://github.com/${{ github.repository }}.git#branch=main,subdir=packages/proto"
           else
-            echo "Skipping buf breaking: no proto baseline on main yet (initial proto import)"
+            echo "buf breaking: main (${baseline_sha}) has no packages/proto/buf.yaml; treating this as the initial proto import"
           fi
+
+  # P0-13: check-openapi-snapshot.sh only proves the committed snapshot is fresh, so
+  # regenerating it inside a PR could legalise a /v1 break. api-breaking.sh diffs the
+  # snapshot against the merge-base of the PR base branch instead.
+  #
+  # It runs only on pull_request: github.base_ref is empty on push, and an empty base
+  # would make the gate diff HEAD against itself (a vacuous pass).
+  #
+  # Trigger: run_go. The gate's own script (infra/scripts/api-breaking.sh) is in the
+  # `go` path filter for exactly that reason: a PR that weakens or breaks the gate must
+  # run the gate, not skip it. Its inputs already travel with `go` too — the oasdiff pin
+  # in .github/tools/** and the committed snapshot in services/api/**.
+  api-breaking:
+    name: api-breaking
+    needs: [changes]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.run_go == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # api-breaking.sh needs a real merge-base; a shallow clone exits 2.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: OpenAPI breaking-change gate against the PR base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          base_ref="${BASE_REF:?github.base_ref is required for the OpenAPI breaking gate}"
+          git fetch --no-tags origin "+refs/heads/${base_ref}:refs/remotes/origin/${base_ref}"
+          # The baseline is named by its remote-tracking ref: api-breaking.sh validates it
+          # with `git rev-parse <ref>^{commit}`, and a PR checkout is detached at
+          # refs/pull/N/merge with no local branch named after the base.
+          bash infra/scripts/api-breaking.sh "origin/${base_ref}"
 
   proto-contract:
     name: proto-contract
@@ -337,14 +666,14 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -352,6 +681,11 @@ jobs:
       - name: Generate stubs (ephemeral; not committed)
         working-directory: packages/proto
         run: buf generate
+      # The shared fixture transaction contract needs the generated stubs this job
+      # produces: sqlmock records every statement, so restoring the retired
+      # app.is_service_account write turns these tests red. No database is needed.
+      - name: Fixture transaction contract tests
+        run: go test -tags=integration -count=1 -run '^TestWithServiceAccount' ./infra/testing/testutil/
       - uses: ./.github/actions/setup-pnpm-node
       - name: Type-check generated TypeScript stubs
         run: pnpm exec tsc -p packages/proto/tsconfig.json
@@ -405,7 +739,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -418,6 +752,28 @@ jobs:
         run: docker compose -f infra/compose/test/docker-compose.yml config
       - name: Validate observability compose
         run: docker compose -f infra/compose/observability/docker-compose.yml --env-file infra/compose/observability/.env.example config
+      # The only supported deployment profile (ADR-0097) was validated by nothing in
+      # this job: dev, test and observability were, so a broken v1 compose file
+      # reached a release before anything read it. Render it from the tracked
+      # template, never from an operator `.env`: `make v1-secrets` does not run in
+      # CI, and the template leaves the secrets empty on purpose. Compose's `:?`
+      # treats an empty value as missing, so a blank assignment is filled with a
+      # CI-only placeholder, and a required key the generator appends to the
+      # operator `.env` but the template omits is added the same way. Nothing is
+      # started and no value here is a secret.
+      - name: Validate v1-single-node compose
+        run: |
+          set -euo pipefail
+          template=infra/compose/v1-single-node/.env.example
+          rendered="$(mktemp)"
+          trap 'rm -f "$rendered"' EXIT
+          sed -E 's/^([A-Z0-9_]+)=$/\1=ci-placeholder/' "$template" >"$rendered"
+          while read -r name; do
+            grep -qE "^${name}=" "$rendered" || printf '%s=ci-placeholder\n' "$name" >>"$rendered"
+          done < <(grep -oE '\$\{[A-Z0-9_]+:\?' infra/compose/v1-single-node/compose.yml |
+            sed 's/[${:?]//g' | sort -u)
+          docker compose -f infra/compose/v1-single-node/compose.yml --env-file "$rendered" config >/dev/null
+          echo "v1-single-node profile renders from the tracked template"
 
   db-migrate-smoke:
     name: db-migrate-smoke
@@ -444,14 +800,14 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -493,6 +849,296 @@ jobs:
         env:
           TRUNK_API_TOKEN: ${{ secrets.TRUNK_API_TOKEN }}
 
+  # P1-11: the memory-context bundle smoke is the only check that proves the supported
+  # profile migrates, seeds, starts, and serves a tenant-isolated memory. It ran only
+  # locally (make bundle-smoke) before this job. The script refuses a dirty tracked tree
+  # and requires GITHUB_SHA == HEAD, so the evidence it writes names this commit.
+  #
+  # Trigger: only what can change the bundle definition. run_compose covers
+  # infra/compose/**, the smoke script itself (infra/scripts/bundle-smoke.sh), plus any
+  # full run; the raw `docker` filter covers Dockerfiles; the raw `go` filter covers Go
+  # source, because the auth image compiles packages/healthcheck and services/auth, so a
+  # Go edit can break the build this job is the only check on. That costs up to 40
+  # minutes on a Go-only PR and is accepted deliberately: the alternative is a green CI
+  # run over an image that does not compile. The raw `go` output is used instead of
+  # run_go because run_go is also set by workflows/deps changes, where this job adds no
+  # signal beyond the full matrix. run_python stays absent: it is set by any services/**
+  # edit, which cannot alter the bundle. No explicit push condition is needed: force-full
+  # sets run_compose=true on push to main, on the nightly schedule, and on force_full
+  # dispatch.
+  bundle-smoke:
+    name: bundle-smoke
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.run_compose == 'true' ||
+      needs.changes.outputs.docker == 'true' ||
+      needs.changes.outputs.go == 'true'
+    timeout-minutes: 40
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The auth image compiles packages/healthcheck, which imports the generated
+      # protobuf stubs under packages/proto/gen. That tree is gitignored and absent from
+      # a fresh checkout, so `docker compose build` fails with "no required module
+      # provides package .../packages/proto/gen/go/ibex/auth/v1" unless the stubs are
+      # generated first. Generation is ephemeral and does not dirty the tracked tree, so
+      # the smoke's clean-checkout precondition still holds.
+      - uses: ./.github/actions/setup-buf
+      - name: Generate protobuf stubs (ephemeral; not committed)
+        working-directory: packages/proto
+        run: buf generate
+      - name: Run memory-context bundle smoke
+        run: bash infra/scripts/bundle-smoke.sh
+      # The artifact is the input release-manifest.py --smoke-results needs to promote a
+      # bundle to smoke-passed; wiring it into the release workflow is a separate change.
+      - name: Upload bundle smoke evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-smoke-result
+          path: bundle-smoke-result.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # W7.5: `make v1-smoke` proves the supported profile with an authenticated edge
+  # request (O06) — 200 with a matching org_id, 401 without a token, 403 for another
+  # org path, and one chat completion whose X-IBEX-Context-Fallback is false. The
+  # target existed and was strict (exit 4 on a skip, 5 on a bad attempt budget) but
+  # nothing in CI ran it, so a profile that could not serve was invisible here.
+  #
+  # Trigger: the `v1` path filter — the profile's compose file, every service tree it
+  # builds, the packages and migrations those images embed, the Make target, the
+  # secret/TLS generators, the dotenv reader and the pgBackRest template. It is
+  # deliberately not `run_compose`: dev-tool.sh and the service trees match no compose
+  # path, and both can break this job.
+  #
+  # Cost, stated plainly: thirteen images, twenty-plus containers, and TEI — a ~2.3 GB
+  # image whose first start downloads ~2.3 GB of bge-m3 weights. That is why it is
+  # filtered instead of running on every PR, and why the `v1` filter is narrower than
+  # `services/**` alone would suggest (it still includes it: an image that does not
+  # build is the failure this job exists to catch).
+  #
+  # Sizing, from this repository's own records rather than a guess
+  # (engineering/architecture-v2/29-v1-single-node-start-record-2026-11-07.md and
+  # site/content/docs/12.deployment/05.v1-single-node.md): TEI peaks near 8 GB RSS with
+  # the 2048-token batch, the application plane near 3 GB, and the one-time warmup
+  # needed roughly 10 GB of free disk. A standard runner is 4 vCPU / 16 GB RAM / ~14 GB
+  # SSD, so the job removes the preinstalled toolchains it never uses before building.
+  # Memory fits with ~5 GB to spare; disk is the tightest constraint here.
+  #
+  # Timeout: two waits, both bounded, because they cover different phases and only the
+  # second one was bounded before.
+  #   * `docker compose up -d` blocks on the profile's own dependency edges, and
+  #     `embedder` carries `depends_on: tei: condition: service_healthy`, which every
+  #     other service inherits transitively (memory -> embedder, worker/context ->
+  #     memory). TEI's compose healthcheck allows a two-hour `start_period` for a
+  #     ~2.3 GB model download, so a stalled download was bounded only by this job's
+  #     timeout: the failure would have been a killed runner with no diagnosis. The job
+  #     therefore sets IBEX_V1_TEI_START_PERIOD=600s and IBEX_V1_TEI_HEALTH_RETRIES=30 (both
+  #     interpolated by infra/compose/v1-single-node/compose.yml, whose defaults stay
+  #     the operator posture), which bounds that wait at 15 minutes and fails as an
+  #     unhealthy TEI plus the `make v1-ps` diagnostics step.
+  #   * IBEX_V1_HEALTH_ATTEMPTS=900 bounds the waiter that runs after `up` returns at 30
+  #     minutes (it sleeps 2 s per attempt, so the default 3600 would hold a runner for
+  #     two hours).
+  # 90 minutes leaves 60 for the cold build of thirteen images — bundle-smoke spends up
+  # to 40 on three — plus migrate, provision, bootstrap and the smoke itself, and still
+  # fails before GitHub's 6-hour ceiling. Worst case on the stall path is 60 + 15 = 75
+  # minutes, inside the timeout, so the job reports a diagnosis instead of being killed.
+  v1-smoke:
+    name: v1-smoke
+    needs: [changes]
+    if: needs.changes.outputs.run_v1 == 'true'
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # 8443 is the port in the recorded start and needs no privileged bind; the
+      # compose interpolation, `make v1-url` and the smoke all read it from here.
+      IBEX_EDGE_PORT: "8443"
+      # Bounds the Compose dependency wait (600 s start period + 30 retries x 10 s
+      # interval = 15 minutes). The profile's defaults are 7200s/360 for operator hosts.
+      IBEX_V1_TEI_START_PERIOD: "600s"
+      IBEX_V1_TEI_HEALTH_RETRIES: "30"
+      # Bounds the waiter `make v1-up` runs after `up` returns, at 30 minutes.
+      IBEX_V1_HEALTH_ATTEMPTS: "900"
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The auth image compiles packages/healthcheck, which imports the generated
+      # protobuf stubs under packages/proto/gen. That tree is gitignored and absent
+      # from a fresh checkout, so the stubs are generated first (same reason as
+      # bundle-smoke).
+      - uses: ./.github/actions/setup-buf
+      - name: Generate protobuf stubs (ephemeral; not committed)
+        working-directory: packages/proto
+        run: buf generate
+
+      # The one-time TEI warmup needs roughly 10 GB free. The runner image carries
+      # SDKs this job never uses; removing them is what keeps the thirteen images
+      # plus the model download inside the disk budget.
+      - name: Reclaim runner disk for the thirteen-image build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Generate the profile .env and file secrets
+        run: make v1-secrets
+
+      # v1-up rebuilds every image, waits for all health-checked services, arms WAL
+      # archiving (soft), and runs the smoke itself while the bootstrap PAT is still
+      # readable. The explicit `make v1-smoke` below is the strict check: it fails on
+      # the skip code 4 that v1-up downgrades to a warning.
+      - name: Start the v1-single-node profile
+        run: make v1-up
+
+      - name: Prove the profile with an authenticated edge request
+        run: make v1-smoke
+
+      # Diagnostics only: service status and health. Container logs are dumped by
+      # the next step, through a redaction filter; this one stays log-free.
+      - name: Profile status on failure
+        if: failure()
+        run: |
+          make v1-ps || true
+          docker compose -p ibex-v1-single-node ps --format json 2>/dev/null || true
+
+      # The smoke's chat assertion reports the symptom, not the cause: the proxy
+      # answered 200 with X-IBEX-Context-Fallback: true, which means it
+      # fail-opened to directive-only messages instead of injecting assembled
+      # context. Five degraded attempts with every container healthy rule out a
+      # cold start, so the proxy's own log line is the only evidence that names
+      # the reason.
+      #
+      # The line to look for in the `proxy` block below (JSON, one object per
+      # line; packages/contextclient/client.go:155-172, Client.fallback):
+      #   {"level":"WARN","message":"context assemble failed; fail-open",
+      #    "service":"proxy","grpc_code":"Unavailable","elapsed_ms":0,...}
+      #   {"level":"ERROR","message":"context assemble unexpected failure; fail-open",...}
+      # `grpc_code` alone does not say what happened; read it with `elapsed_ms`:
+      #   Unavailable near 0 ms -- the channel never reached the peer. The verdict
+      #     is connection state (connecting, or asleep in gRPC's backoff, whose
+      #     MaxDelay ADR-0097 section 4 bounds to 2 s here), never a budget.
+      #   DeadlineExceeded near 2000 ms -- a real client timeout, at
+      #     IBEX_CONTEXT_ASSEMBLE_TIMEOUT (2s, compose.yml:381). Not 1801 ms: that
+      #     is the next case, and calling it a timeout hides a different failure.
+      #   DeadlineExceeded near 1800 ms -- the context server's own assembly wall
+      #     (IBEX_CONTEXT_TIMEOUT/IBEX_CONTEXT_DEADLINE_MS, compose.yml:624-625).
+      #   Canceled -- the caller went away first.
+      # Any other code is a non-transient failure and is logged at ERROR. The same
+      # outcome is counted as
+      # ibex_proxy_context_assemble_fallback_total{reason="..."} on the proxy's
+      # /metrics, which this job does not scrape.
+      #
+      # Redaction: these logs are public in CI. The Go services redact by
+      # attribute key only (packages/logger/redact.go replaces the values of
+      # token/password/secret/authorization/... keys), so a credential embedded
+      # in a message or error string, and every Python service, sits outside that
+      # guarantee. The filter is defence in depth on top of it and lives in
+      # infra/scripts/redact_container_logs.py: it masks credentials wherever they
+      # appear in the line -- inside a message, an error string, a stack trace or
+      # a URL, not only under a credential key -- plus Authorization/Cookie
+      # values, Bearer/Basic/Digest credentials, and long opaque runs on a line
+      # that carried such a key. It prints only a count of what it masked, never
+      # a value.
+      - name: Profile service logs on failure (redacted)
+        if: failure()
+        run: |
+          # This step runs on an already-failing job, so it must not replace the
+          # smoke's exit code: every command is best-effort and the step exits 0.
+          set +e
+
+          project=ibex-v1-single-node
+          compose_file=infra/compose/v1-single-node/compose.yml
+          env_file=infra/compose/v1-single-node/.env
+          tail_lines=300
+
+          # Same runtime selection as infra/scripts/dev-tool.sh `compose()`, so
+          # this reaches the containers the way `make v1-up` created them.
+          case "${IBEX_RUNTIME:-auto}" in
+            docker) compose=(docker compose) ;;
+            podman) compose=(podman compose) ;;
+            podman-compose) compose=(podman-compose) ;;
+            auto)
+              if docker compose version >/dev/null 2>&1; then
+                compose=(docker compose)
+              elif podman compose version >/dev/null 2>&1; then
+                compose=(podman compose)
+              else
+                compose=(podman-compose)
+              fi
+              ;;
+            *)
+              echo "::warning::unknown IBEX_RUNTIME=${IBEX_RUNTIME}; cannot dump container logs"
+              exit 0
+              ;;
+          esac
+          # -f and --env-file mirror `compose_with_mode v1`; -p matches the
+          # project the status step above addresses.
+          compose_args=(-f "$compose_file" --env-file "$env_file" -p "$project")
+
+          # The filter is repository code with a main(), not a heredoc: it
+          # decides what may enter a public log, and a heredoc inside a workflow
+          # cannot be executed or tested outside a failing CI job -- which is how
+          # a bypass (a credential quoted inside a `message` value survived)
+          # reached review with no test behind it. Its tests are
+          # infra/scripts/test_redact_container_logs.py, wired into repo-guards.
+          filter=infra/scripts/redact_container_logs.py
+
+          # Services the chat assertion depends on: the proxy performs the
+          # fail-open, context is the gRPC peer it gives up on, memory backs
+          # context's retrieval, and tei embeds the query.
+          for svc in proxy context memory tei; do
+            echo
+            echo "===== logs: ${svc} (last ${tail_lines} lines, redacted) ====="
+            timeout 120 "${compose[@]}" "${compose_args[@]}" \
+              logs --no-color --tail "$tail_lines" "$svc" 2>&1 \
+              | python3 "$filter" "$svc" \
+              || echo "[logs] ${svc}: dump failed or timed out"
+          done
+
+          # The one-shots gate the profile (migrate gates every application
+          # container, bootstrap produces the PAT the smoke authenticates with).
+          # Their output is only worth reading when one of them exited non-zero.
+          for svc in migrate bootstrap; do
+            code="$("${compose[@]}" "${compose_args[@]}" \
+              ps -a --format '{{.ExitCode}}' "$svc" 2>/dev/null | head -n 1)"
+            case "$code" in
+              ''|0)
+                echo "[logs] ${svc}: exit ${code:-not recorded}; not dumped"
+                ;;
+              *)
+                echo
+                echo "===== logs: ${svc} (exited ${code}; last ${tail_lines} lines, redacted) ====="
+                timeout 120 "${compose[@]}" "${compose_args[@]}" \
+                  logs --no-color --tail "$tail_lines" "$svc" 2>&1 \
+                  | python3 "$filter" "$svc" \
+                  || echo "[logs] ${svc}: dump failed or timed out"
+                ;;
+            esac
+          done
+
+          # Never fail: the smoke's failure is the signal this step explains.
+          exit 0
+
   auth-validate-smoke:
     name: auth-validate-smoke
     needs: [changes, proto-contract, db-migrate-smoke]
@@ -518,14 +1164,14 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -598,14 +1244,14 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -694,14 +1340,14 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -774,14 +1420,14 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -837,14 +1483,14 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -870,14 +1516,14 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -909,7 +1555,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -917,21 +1563,54 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: ./.github/actions/setup-buf
       - name: Generate protobuf stubs (PR head)
         working-directory: packages/proto
         run: buf generate
+      # G02: test_check_reproducibility skips its schema assertions when jsonschema is
+      # absent, so this gate used to pass while validating nothing. The validator is
+      # installed from the hash-locked requirement file and IBEX_REQUIRE_JSONSCHEMA
+      # makes a skip a failure instead of a silent pass.
+      - name: Provision hash-locked jsonschema for the pipeline tests
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --no-cache-dir \
+            --only-binary :all: --require-hashes \
+            -r .github/requirements/jsonschema.txt
       - name: Run benchmark pipeline unit tests
+        env:
+          IBEX_REQUIRE_JSONSCHEMA: "1"
         run: |
           set -euo pipefail
           go test ./benchmarks/go/...
           python benchmarks/scripts/test_pipeline.py
+      # benchmarks/memory has no test job of its own. This is the job that runs on
+      # a benchmarks-only change, and the file is named directly because the tree
+      # has a duplicate test_regression_gate.py basename that aborts collection.
+      - name: Provision benchmark corpus test dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --no-cache-dir \
+            --only-binary :all: --require-hashes \
+            -r .github/requirements/bench-corpus-test.txt
+      - name: Run benchmark corpus transaction tests
+        run: python -m pytest -q benchmarks/memory/test_corpus_transaction.py
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Set up context artifact test runtime
+        run: |
+          bash infra/scripts/context-uv-sync.sh
+          uv pip install --python services/context/.venv/bin/python \
+            --only-binary :all: --require-hashes \
+            -r .github/requirements/jsonschema.txt
+      - name: Run context artifact unit tests
+        run: services/context/.venv/bin/python -m pytest benchmarks/scripts/test_context_assembly_artifact.py
       - name: Prepare base-branch worktree
         env:
           BASE_REF: ${{ github.base_ref }}
@@ -986,7 +1665,7 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload benchmark gate evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-benchmark-gate
           path: |
@@ -1007,14 +1686,14 @@ jobs:
         service: [auth, proxy, relay]
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -1053,7 +1732,7 @@ jobs:
   relay-integration:
     name: relay-integration
     needs: [changes, proto-contract, db-migrate-smoke]
-    if: needs.changes.outputs.run_go == 'true'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1075,14 +1754,14 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -1128,7 +1807,7 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379/0
     services:
       redis:
-        image: redis:7
+        image: redis:7.4.2@sha256:fbdbaea47b9ae4ecc2082ecdb4e1cea81e32176ffb1dcf643d422ad07427e5d9
         ports:
           - 6379:6379
         options: >-
@@ -1138,18 +1817,18 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Embedder unit tests (pytest + ruff)
@@ -1165,6 +1844,9 @@ jobs:
     env:
       # Dedicated URL so Settings.redis_url (REDIS_URL alias) stays empty in unit tests.
       IBEX_MCP_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      # P1-02: the descriptor gate compares against the PR base commit, not the moving
+      # base branch tip. Empty on push, where the script falls back to the local --check.
+      IBEX_MCP_DESCRIPTOR_BASE_REF: ${{ github.event.pull_request.base.sha }}
     services:
       redis:
         image: redis:7.4.2@sha256:fbdbaea47b9ae4ecc2082ecdb4e1cea81e32176ffb1dcf643d422ad07427e5d9
@@ -1177,20 +1859,40 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
+
+      # P1-02: the descriptor gate diffs the committed record against the commit this PR
+      # targets. A branch name is not enough — refs/heads/<base> moves, so once the base
+      # branch advanced after the PR opened the gate compared the record against a tree
+      # the PR never contained and judged the wrong base. The job env passes
+      # github.event.pull_request.base.sha as IBEX_MCP_DESCRIPTOR_BASE_REF and this step
+      # fetches exactly that commit, so the script's `git show <ref>:<path>` resolves to
+      # the PR base. The checkout is shallow and drops its credentials, so the fetch is
+      # depth 1 and unauthenticated — the repository is public, the same trade the
+      # api-breaking job makes. On push the event carries no base SHA, the variable is
+      # empty, and the script falls back to the local `--check`; the PR run that produced
+      # the merge commit already ran this gate against the base.
+      - name: Fetch the PR base commit for the descriptor gate
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base_sha="${BASE_SHA:?github.event.pull_request.base.sha is required on pull_request}"
+          git fetch --no-tags --depth=1 origin "$base_sha"
       - name: MCP memory unit tests (pytest + ruff)
         run: bash infra/scripts/mcp-memory-test-ci.sh
 
@@ -1203,18 +1905,18 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: MCP gateway enforcement-core tests (pytest + ruff)
@@ -1227,22 +1929,46 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      # P1-02: the descriptor gate compares against the PR base commit, not the moving
+      # base branch tip. Empty on push, where the script falls back to the local --check.
+      IBEX_MCP_DESCRIPTOR_BASE_REF: ${{ github.event.pull_request.base.sha }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
+
+      # P1-02: the descriptor gate diffs the committed record against the commit this PR
+      # targets. A branch name is not enough — refs/heads/<base> moves, so once the base
+      # branch advanced after the PR opened the gate compared the record against a tree
+      # the PR never contained and judged the wrong base. The job env passes
+      # github.event.pull_request.base.sha as IBEX_MCP_DESCRIPTOR_BASE_REF and this step
+      # fetches exactly that commit, so the script's `git show <ref>:<path>` resolves to
+      # the PR base. The checkout is shallow and drops its credentials, so the fetch is
+      # depth 1 and unauthenticated — the repository is public, the same trade the
+      # api-breaking job makes. On push the event carries no base SHA, the variable is
+      # empty, and the script falls back to the local `--check`; the PR run that produced
+      # the merge commit already ran this gate against the base.
+      - name: Fetch the PR base commit for the descriptor gate
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base_sha="${BASE_SHA:?github.event.pull_request.base.sha is required on pull_request}"
+          git fetch --no-tags --depth=1 origin "$base_sha"
       - name: MCP operator gateway unit tests (pytest + ruff + coverage)
         run: bash infra/scripts/mcp-operator-test-ci.sh
 
@@ -1255,18 +1981,18 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Memory unit tests (pytest + ruff)
@@ -1281,18 +2007,18 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Check API OpenAPI snapshot freshness
@@ -1301,6 +2027,22 @@ jobs:
         run: bash infra/scripts/api-test-ci.sh
       - name: Check API mounted-route inventory freshness
         run: services/api/.venv/bin/python services/api/scripts/route_inventory.py --check
+
+      # app/schemas/model_pattern_normalize.py reads the shared golden corpus from
+      # /app/packages/... inside the image, so only a run inside the built image
+      # proves the file is there and readable by the account the server runs as.
+      - name: Build the API runtime image for the fixture check
+        run: docker build -f services/api/Dockerfile -t ibex-api-fixture-check:ci .
+      - name: Check the model-pattern golden is packaged
+        run: IBEX_CONTAINER_CLI=docker bash infra/scripts/check-api-image-fixture.sh --image ibex-api-fixture-check:ci
+
+      - name: Release manifest tests
+        run: uv run --no-project --no-build --with-requirements infra/scripts/release-manifest-test-requirements.txt python3 infra/scripts/test_release_manifest.py
+
+      # The validator is the last gate before release-manifest.json is uploaded, and
+      # the schema's `format: date-time` only bites when a format checker is passed.
+      - name: Release manifest validator tests
+        run: uv run --no-project --no-build --with-requirements infra/scripts/release-manifest-test-requirements.txt python3 infra/scripts/test_validate_release_manifest.py
 
   api-integration:
     name: api-integration
@@ -1326,23 +2068,33 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      redis:
+        # redis 7.4.2 — immutable pin (mutable :7 must not be used in CI).
+        image: redis:7.4.2@sha256:fbdbaea47b9ae4ecc2082ecdb4e1cea81e32176ffb1dcf643d422ad07427e5d9
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: API tenant / GUC integration tests
@@ -1350,6 +2102,9 @@ jobs:
           POSTGRES_TEST_DSN: postgres://ibex:ibex@127.0.0.1:5432/ibex?sslmode=disable
           POSTGRES_MIGRATE_DSN: postgres://ibex:ibex@127.0.0.1:5432/ibex?sslmode=disable
           IBEX_API_DATABASE_URL: postgres://ibex:ibex@127.0.0.1:5432/ibex?sslmode=disable
+          # Dedicated real-Redis rate-limit suite URL; the fixture fails closed
+          # when it is configured but unreachable, and refuses to skip in CI.
+          IBEX_API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: bash infra/scripts/api-integration-test-ci.sh
 
   worker-test:
@@ -1361,18 +2116,18 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Worker unit tests (pytest + ruff)
@@ -1387,18 +2142,18 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Context unit tests (pytest + ruff)
@@ -1415,12 +2170,12 @@ jobs:
   worker-integration:
     name: worker-integration
     needs: changes
-    if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
     env:
-      REDIS_URL: redis://127.0.0.1:6379/0
+      REDIS_URL: redis://127.0.0.1:6380/0
       REDIS_DB_QUEUE: "1"
       REDIS_DB_RESULTS: "3"
       # HTTP for worker; native for golang-migrate (CH native stays on host :9000).
@@ -1439,7 +2194,7 @@ jobs:
       redis:
         image: redis:7.4.2@sha256:fbdbaea47b9ae4ecc2082ecdb4e1cea81e32176ffb1dcf643d422ad07427e5d9
         ports:
-          - 6379:6379
+          - 6380:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s
@@ -1477,21 +2232,21 @@ jobs:
           --health-start-period 15s
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Start MinIO and create sessions bucket
@@ -1551,21 +2306,21 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Memory PgVectorStore integration tests
@@ -1577,7 +2332,7 @@ jobs:
   idempotency-conformance:
     name: idempotency-conformance
     needs: changes
-    if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'))
     timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
@@ -1600,21 +2355,21 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Migrate up
         env:
           POSTGRES_MIGRATE_DSN: postgres://ibex:ibex@127.0.0.1:5432/ibex?sslmode=disable
         run: go run ./infra/migrations/postgres/cmd/migrate -command up
-      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: request-idempotency-core.v1 conformance suite
@@ -1626,7 +2381,7 @@ jobs:
   mcp-operator-integration:
     name: mcp-operator-integration
     needs: changes
-    if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'))
     timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
@@ -1657,25 +2412,25 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Migrate up
         env:
           POSTGRES_MIGRATE_DSN: postgres://ibex:ibex@127.0.0.1:5432/ibex?sslmode=disable
         run: go run ./infra/migrations/postgres/cmd/migrate -command up
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: MCP operator read isolation (RLS + cross-tenant)
@@ -1688,7 +2443,7 @@ jobs:
   memory-security-integration:
     name: memory-security-integration
     needs: changes
-    if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1720,21 +2475,21 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Memory security integration tests (m3.E.1 ISO-*)
@@ -1746,7 +2501,7 @@ jobs:
   security-integration-p35:
     name: security-integration-p35
     needs: changes
-    if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1778,21 +2533,21 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - uses: ./.github/actions/setup-buf
@@ -1810,7 +2565,7 @@ jobs:
   e2e-smoke-p3-memory:
     name: e2e-smoke-p3-memory
     needs: changes
-    if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1841,21 +2596,21 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - uses: ./.github/actions/setup-buf
@@ -1871,7 +2626,7 @@ jobs:
   e2e-smoke-p35:
     name: e2e-smoke-p3.5
     needs: changes
-    if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1903,21 +2658,21 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - uses: ./.github/actions/setup-buf
@@ -1933,7 +2688,7 @@ jobs:
   verify-phase25:
     name: verify-phase25
     needs: changes
-    if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true' || needs.changes.outputs.run_compose == 'true'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_python == 'true' || needs.changes.outputs.run_compose == 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1943,7 +2698,7 @@ jobs:
       IBEX_MCP_TEST_REDIS_URL: redis://127.0.0.1:6379/0
     services:
       redis:
-        image: redis:7
+        image: redis:7.4.2@sha256:fbdbaea47b9ae4ecc2082ecdb4e1cea81e32176ffb1dcf643d422ad07427e5d9
         ports:
           - 6379:6379
         options: >-
@@ -1953,14 +2708,14 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -1968,11 +2723,11 @@ jobs:
       - name: Generate protobuf stubs
         working-directory: packages/proto
         run: buf generate
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Phase 2.5 exit gate (packages + Python; no live multi-service e2e)
@@ -1987,7 +2742,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -1998,7 +2753,7 @@ jobs:
           fetch-depth: 0
       - name: Ensure origin/main for complexity new-from-rev
         run: bash infra/scripts/ensure-origin-main.sh
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-buf
@@ -2029,21 +2784,20 @@ jobs:
   go-fuzz:
     name: go-fuzz
     needs: changes
-    if: needs.changes.outputs.run_go == 'true'
-    continue-on-error: true
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_full == true || needs.changes.outputs.run_go == 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Run Go fuzz smoke (chat request parser)
@@ -2063,14 +2817,14 @@ jobs:
       actions: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.0
+      - uses: ./.github/actions/setup-trivy
         with:
           version: v0.70.0
       - name: Run Trivy filesystem scan
@@ -2097,7 +2851,7 @@ jobs:
             exit 1
           fi
       - name: Upload Trivy SARIF
-        uses: github/codeql-action/upload-sarif@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         if: always()
         with:
           sarif_file: trivy-results.sarif
@@ -2106,33 +2860,72 @@ jobs:
   osv-scan:
     name: osv-scan
     needs: changes
-    if: github.event_name != 'schedule' && needs.changes.outputs.run_security == 'true'
+    if: needs.changes.outputs.run_security == 'true'
     permissions:
       security-events: write
       contents: read
       actions: read
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a345acffa64b0eaede81a3d9aae6141214d9c8fc # v2.6.0
     with:
-      # OSV scans JS lockfiles only. Go module vulnerabilities are enforced by
-      # the govulncheck job (reachable-code analysis). GO-2026-5932 is a
-      # module-level openpgp advisory with no fixed version; OSV flags
-      # golang.org/x/crypto even when only argon2 is imported and call analysis
-      # cannot mark it unexecuted. See ADR-0008.
+      # OSV scans the JS lockfile and every Python lockfile. Go module
+      # vulnerabilities are enforced by the govulncheck job (reachable-code
+      # analysis). GO-2026-5932 is a module-level openpgp advisory with no fixed
+      # version; OSV flags golang.org/x/crypto even when only argon2 is imported
+      # and call analysis cannot mark it unexecuted. See ADR-0008.
+      #
+      # Python was not covered at all before this: `--lockfile pnpm-lock.yaml`
+      # was the only input, so none of the fifteen `uv.lock` files was ever
+      # scanned -- Trivy checks images and the filesystem, bandit is SAST, and
+      # govulncheck is Go. A Python CVE could reach a release unnoticed. One
+      # invocation covers all of them (`--lockfile` is repeatable, and exits on
+      # the first failing scan), which costs ~12 s against the OSV API; the list
+      # is spelled out rather than `--recursive` so go.sum stays out of this job
+      # for the ADR-0008 reason above.
       scan-args: |-
         --lockfile
         pnpm-lock.yaml
+        --lockfile
+        infra/tests/idempotency-conformance/uv.lock
+        --lockfile
+        packages/apierror_py/uv.lock
+        --lockfile
+        packages/authclient/uv.lock
+        --lockfile
+        packages/ibex_async_db/uv.lock
+        --lockfile
+        packages/ibex_idempotency/uv.lock
+        --lockfile
+        packages/mcp_gateway/uv.lock
+        --lockfile
+        packages/mcp_runtime/uv.lock
+        --lockfile
+        packages/mcp_tool_descriptors/uv.lock
+        --lockfile
+        services/api/uv.lock
+        --lockfile
+        services/context/uv.lock
+        --lockfile
+        services/embedder/uv.lock
+        --lockfile
+        services/mcp-memory/uv.lock
+        --lockfile
+        services/mcp-operator/uv.lock
+        --lockfile
+        services/memory/uv.lock
+        --lockfile
+        services/worker/uv.lock
 
   site-build:
     name: site-build
     needs: [changes, repo-guards]
-    if: needs.changes.outputs.run_web == 'true'
+    if: needs.changes.outputs.run_site == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -2253,7 +3046,7 @@ jobs:
 
       - name: Upload site browser evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: site-browser-evidence
           path: site/test-results/
@@ -2269,7 +3062,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -2300,13 +3093,14 @@ jobs:
           cleanup() { kill "${server_pid}" 2>/dev/null || true; }
           trap cleanup EXIT
           for _ in $(seq 1 30); do
-            if curl --fail --silent --show-error http://127.0.0.1:3100/dashboard >/tmp/console-dashboard.html; then
+            if curl --fail --silent --show-error "http://127.0.0.1:3100/?demo=1" >/tmp/console-overview.html; then
               break
             fi
             sleep 1
           done
-          grep -Fq "Overview unavailable" /tmp/console-dashboard.html
-          if grep -Fq "1,284,092" /tmp/console-dashboard.html; then
+          grep -Fq "Organization snapshot unavailable" /tmp/console-overview.html
+          grep -Fq "No counts are invented for the gap." /tmp/console-overview.html
+          if grep -Fq "1,284,092" /tmp/console-overview.html; then
             echo "forbidden fixture metric leaked into production preview HTML" >&2
             exit 1
           fi
@@ -2315,18 +3109,18 @@ jobs:
         run: |
           set -euo pipefail
           log_file="${RUNNER_TEMP}/console-d1.log"
-          (cd services/console && NODE_ENV=production PORT=3101 CONSOLE_DATA_MODE=live CONSOLE_READ_ONLY=1 IBEX_OPERATOR_API_ORIGIN=http://127.0.0.1:3199 pnpm start >"${log_file}" 2>&1) &
+          (cd services/console && NODE_ENV=production PORT=3101 CONSOLE_READ_ONLY=1 IBEX_OPERATOR_API_ORIGIN=http://127.0.0.1:3199 pnpm start >"${log_file}" 2>&1) &
           server_pid=$!
           cleanup() { kill "${server_pid}" 2>/dev/null || true; }
           trap cleanup EXIT
           for _ in $(seq 1 30); do
-            if curl --fail --silent --show-error -H 'Cookie: ibex_session=fixture-test-cookie' http://127.0.0.1:3101/dashboard >/tmp/console-d1.html; then
+            if curl --fail --silent --show-error -H 'Cookie: ibex_session=fixture-test-cookie' "http://127.0.0.1:3101/?demo=1" >/tmp/console-d1.html; then
               break
             fi
             sleep 1
           done
-          grep -Fq "Organization overview is unavailable" /tmp/console-d1.html
-          grep -Fq "No mock values are substituted" /tmp/console-d1.html
+          grep -Fq "Organization snapshot unavailable" /tmp/console-d1.html
+          grep -Fq "No counts are invented for the gap" /tmp/console-d1.html
           if grep -Fq "1,284,092" /tmp/console-d1.html; then
             echo "forbidden fixture metric leaked into live D1 HTML" >&2
             exit 1
@@ -2350,7 +3144,7 @@ jobs:
 
       - name: Upload Console browser evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: console-d0-d1-browser-evidence
           path: services/console/test-results/
@@ -2366,7 +3160,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -2376,7 +3170,7 @@ jobs:
       - name: Hadolint all Dockerfiles
         run: |
           # Dockerfiles today: services/auth, services/proxy, services/embedder, services/mcp-memory, services/mcp-operator.
-          # Pending: services/memory, services/dashboard (see engineering/DEPENDENCIES.md §10).
+          # Pending: services/memory (see engineering/DEPENDENCIES.md §10).
           mapfile -t files < <(find . -name 'Dockerfile*' -not -path './.git/*' | sort)
           if [ ${#files[@]} -eq 0 ]; then
             echo "No Dockerfiles found"
@@ -2445,7 +3239,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-gotestsum
@@ -2516,7 +3310,7 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379/0
     services:
       redis:
-        image: redis:7
+        image: redis:7.4.2@sha256:fbdbaea47b9ae4ecc2082ecdb4e1cea81e32176ffb1dcf643d422ad07427e5d9
         ports:
           - 6379:6379
         options: >-
@@ -2526,18 +3320,18 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Embedder pytest coverage
@@ -2562,6 +3356,9 @@ jobs:
       contents: read
     env:
       IBEX_MCP_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      # P1-02: the descriptor gate compares against the PR base commit, not the moving
+      # base branch tip. Empty on push, where the script falls back to the local --check.
+      IBEX_MCP_DESCRIPTOR_BASE_REF: ${{ github.event.pull_request.base.sha }}
     services:
       redis:
         image: redis:7.4.2@sha256:fbdbaea47b9ae4ecc2082ecdb4e1cea81e32176ffb1dcf643d422ad07427e5d9
@@ -2574,20 +3371,35 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
+
+      # Same fetch as mcp-memory-test: this job runs the same descriptor gate, and the
+      # default shallow checkout (fetch-depth 1, credentials dropped) has neither
+      # origin/<base> nor the base commit. Without the fetch the script warns and
+      # degrades to the weaker local `--check`, so the enforcing job would print a
+      # fallback it did not intend. The env above names the PR base commit; this step
+      # fetches exactly that SHA, depth 1, unauthenticated — the repository is public.
+      - name: Fetch the PR base commit for the descriptor gate
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base_sha="${BASE_SHA:?github.event.pull_request.base.sha is required on pull_request}"
+          git fetch --no-tags --depth=1 origin "$base_sha"
       - name: MCP memory pytest coverage
         run: bash infra/scripts/mcp-memory-test-ci.sh
       - name: MCP memory coverage gate
@@ -2610,18 +3422,18 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Memory pytest coverage
@@ -2646,18 +3458,18 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: API pytest coverage
@@ -2682,18 +3494,18 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - name: Worker pytest coverage
@@ -2720,14 +3532,14 @@ jobs:
       actions: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - name: Bandit (Python services)
@@ -2777,14 +3589,14 @@ jobs:
           printf "Bandit skipped: no Python services present\n" > bandit-skip.txt
       - name: Upload Bandit skip note
         if: steps.bandit.outputs.run != 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bandit-skip
           path: bandit-skip.txt
           retention-days: 7
       - name: Upload Bandit SARIF
         if: always() && steps.bandit.outputs.run == 'true'
-        uses: github/codeql-action/upload-sarif@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: bandit.sarif
           category: bandit
@@ -2806,7 +3618,7 @@ jobs:
     if: |
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main' &&
-      needs.changes.outputs.run_web == 'true' &&
+      needs.changes.outputs.run_site == 'true' &&
       needs.changes.outputs.run_go == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -2825,7 +3637,7 @@ jobs:
       always() &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main' &&
-      needs.changes.outputs.run_web == 'true' &&
+      needs.changes.outputs.run_site == 'true' &&
       needs.repo-guards.result == 'success' &&
       needs.site-build.result == 'success' &&
       (needs.changes.outputs.run_go != 'true' || needs.site-go-quality-gate.result == 'success')
@@ -2845,14 +3657,14 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-buf
@@ -2874,14 +3686,14 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - uses: ./.github/actions/setup-buf
@@ -2909,6 +3721,12 @@ jobs:
       - go-mod-tidy
       - capability-catalog-freshness
       - license-check
+      # G03: the SLO rule tier had no gate; it runs unconditionally and is cheap.
+      - slo-rules-check
+      # P1-11: always evaluated here, so a skipped smoke can never be orphaned.
+      - bundle-smoke
+      # W7.5: same shape — filtered, always evaluated, so a skipped run is neutral.
+      - v1-smoke
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -2928,14 +3746,21 @@ jobs:
             "${{ needs.compose-validate.result }}" \
             "${{ needs.go-mod-tidy.result }}" \
             "${{ needs.capability-catalog-freshness.result }}" \
-            "${{ needs.license-check.result }}"
+            "${{ needs.license-check.result }}" \
+            "${{ needs.slo-rules-check.result }}" \
+            "${{ needs.bundle-smoke.result }}" \
+            "${{ needs.v1-smoke.result }}"
 
   ci-gate-go:
     name: ci-gate-go
     needs:
       - changes
       - buf-lint
+      # P0-12: blocking proto breaking gate.
+      - buf-breaking
       - proto-contract
+      # P0-13: OpenAPI /v1 breaking gate (pull_request only; skipped on push).
+      - api-breaking
       - db-migrate-smoke
       - auth-validate-smoke
       - proxy-auth-smoke
@@ -2966,6 +3791,10 @@ jobs:
       - golangci-lint
       - coverage
       - govulncheck
+      # P1-11: skipped unless the bundle definition or a Dockerfile changed.
+      # evaluate-ci-gate.sh treats a skipped child as neutral, so it stays required here
+      # without paying the build on unrelated PRs.
+      - bundle-smoke
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -2978,7 +3807,9 @@ jobs:
         run: |
           bash .github/scripts/evaluate-ci-gate.sh "${{ needs.changes.outputs.run_go == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.benchmarks == 'true') }}" "${{ needs.changes.result }}" \
             "${{ needs.buf-lint.result }}" \
+            "${{ needs.buf-breaking.result }}" \
             "${{ needs.proto-contract.result }}" \
+            "${{ needs.api-breaking.result }}" \
             "${{ needs.db-migrate-smoke.result }}" \
             "${{ needs.auth-validate-smoke.result }}" \
             "${{ needs.proxy-auth-smoke.result }}" \
@@ -3008,10 +3839,11 @@ jobs:
             "${{ needs.e2e-smoke-p35.result }}" \
             "${{ needs.golangci-lint.result }}" \
             "${{ needs.coverage.result }}" \
-            "${{ needs.govulncheck.result }}"
+            "${{ needs.govulncheck.result }}" \
+            "${{ needs.bundle-smoke.result }}"
 
-  ci-gate-web:
-    name: ci-gate-web
+  ci-gate-site:
+    name: ci-gate-site
     needs:
       - changes
       - site-build
@@ -3025,7 +3857,7 @@ jobs:
           persist-credentials: false
       - name: Evaluate site gate
         run: |
-          bash .github/scripts/evaluate-ci-gate.sh "${{ needs.changes.outputs.run_web }}" "${{ needs.changes.result }}" \
+          bash .github/scripts/evaluate-ci-gate.sh "${{ needs.changes.outputs.run_site }}" "${{ needs.changes.result }}" \
             "${{ needs.site-build.result }}"
 
   ci-gate-security:
@@ -3078,6 +3910,7 @@ jobs:
       - e2e-smoke-p3-memory
       - e2e-smoke-p35
       - verify-phase25
+      - bundle-smoke
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -3110,4 +3943,45 @@ jobs:
             "${{ needs.context-test.result }}" \
             "${{ needs.e2e-smoke-p3-memory.result }}" \
             "${{ needs.e2e-smoke-p35.result }}" \
-            "${{ needs.verify-phase25.result }}"
+            "${{ needs.verify-phase25.result }}" \
+            "${{ needs.bundle-smoke.result }}"
+
+  ci-gate-nightly:
+    name: ci-gate-nightly
+    needs:
+      - changes
+      - proto-contract
+      - db-migrate-smoke
+      - go-fuzz
+      - e2e-smoke-p3-memory
+      - e2e-smoke-p35
+      - verify-phase25
+      - memory-security-integration
+      - security-integration-p35
+      - worker-integration
+      - relay-integration
+      - mcp-operator-integration
+      - idempotency-conformance
+    if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.force_full == true))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Evaluate nightly gate
+        run: |
+          bash .github/scripts/evaluate-ci-gate.sh "true" "${{ needs.changes.result }}" \
+            "${{ needs.proto-contract.result }}" \
+            "${{ needs.db-migrate-smoke.result }}" \
+            "${{ needs.go-fuzz.result }}" \
+            "${{ needs.e2e-smoke-p3-memory.result }}" \
+            "${{ needs.e2e-smoke-p35.result }}" \
+            "${{ needs.verify-phase25.result }}" \
+            "${{ needs.memory-security-integration.result }}" \
+            "${{ needs.security-integration-p35.result }}" \
+            "${{ needs.worker-integration.result }}" \
+            "${{ needs.relay-integration.result }}" \
+            "${{ needs.mcp-operator-integration.result }}" \
+            "${{ needs.idempotency-conformance.result }}"

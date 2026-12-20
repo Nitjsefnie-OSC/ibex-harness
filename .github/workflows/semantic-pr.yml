@@ -1,7 +1,13 @@
 name: Semantic PR Title
 
+# Triggered on `pull_request`, not `pull_request_target`. The action only reads the pull
+# request title, so it needs no repository write access and no secrets, and a read-only token
+# is enough even for a fork. `pull_request_target` was measured failing to start for every run
+# in this repository from 2026-12-03T03:26Z (`startup_failure`, zero jobs, no check run), while
+# the workflow file was unchanged and every repository setting was normal. Since
+# `semantic-pr-title` is a required context, that blocked every pull request.
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - edited
@@ -19,11 +25,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
+      # `semantic-pr-title` is a required status context, so the JOB must always run and
+      # succeed. Skipping the job leaves the context unreported and blocks every Dependabot
+      # PR -- which is exactly what a job-level guard did before this. The exemption belongs
+      # on the step: a job whose only step is skipped still concludes `success`.
+      #
+      # Dependabot writes `chore(deps): Bump <pkg> from A to B`, and the subject pattern
+      # rejects a leading capital because a human subject should read as an imperative verb.
+      # A machine-generated title has no mood to enforce.
+      #
+      # The PR author is the key, not `github.actor`: the actor is whoever triggered the run,
+      # so a maintainer editing or reopening a Dependabot PR would re-run the check against the
+      # unchanged title and block it again.
       - uses: amannn/action-semantic-pull-request@48f256284bd46cdaab1048c3721360e808335d50 # v6.1.1
+        if: github.event.pull_request.user.login != 'dependabot[bot]'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

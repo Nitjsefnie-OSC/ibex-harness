@@ -1,0 +1,872 @@
+{
+  "schema": "ibex.contract-registry.v2",
+  "routes": [
+    {
+      "key": "DELETE /v1/agents/{agent_id}",
+      "contract_id": "management.agents.delete.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/agents.py"
+    },
+    {
+      "key": "DELETE /v1/organizations/{org_id}",
+      "contract_id": "management.organizations.delete.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/organizations.py"
+    },
+    {
+      "key": "DELETE /v1/organizations/{org_id}/capture-policies/{policy_id}",
+      "contract_id": "management.capture-policies.delete.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/capture_policies.py"
+    },
+    {
+      "key": "DELETE /v1/organizations/{org_id}/model-policies/{policy_id}",
+      "contract_id": "management.model-policies.delete.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/model_policies.py"
+    },
+    {
+      "key": "DELETE /v1/organizations/{org_id}/providers/{provider_name}",
+      "contract_id": "management.providers.delete.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/providers.py"
+    },
+    {
+      "key": "DELETE /v1/tokens/{token_id}",
+      "contract_id": "management.tokens.delete.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/tokens.py"
+    },
+    {
+      "key": "DELETE /v1/users/{user_id}",
+      "contract_id": "management.users.delete.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/users.py"
+    },
+    {
+      "key": "GET /docs",
+      "contract_id": "platform.docs.read.v1",
+      "owner": "api",
+      "stability": "internal",
+      "status": "shipped",
+      "evidence": "services/api/app/main.py"
+    },
+    {
+      "key": "GET /docs/oauth2-redirect",
+      "contract_id": "platform.docs-oauth2-redirect.read.v1",
+      "owner": "api",
+      "stability": "internal",
+      "status": "shipped",
+      "evidence": "services/api/app/main.py"
+    },
+    {
+      "key": "GET /health",
+      "contract_id": "platform.health.read.v1",
+      "owner": "api",
+      "stability": "internal",
+      "status": "shipped",
+      "evidence": "services/api/app/probes.py"
+    },
+    {
+      "key": "GET /metrics",
+      "contract_id": "platform.metrics.read.v1",
+      "owner": "api",
+      "stability": "internal",
+      "status": "shipped",
+      "evidence": "services/api/app/probes.py"
+    },
+    {
+      "key": "GET /openapi.json",
+      "contract_id": "platform.openapi.json.read.v1",
+      "owner": "api",
+      "stability": "internal",
+      "status": "shipped",
+      "evidence": "services/api/app/main.py"
+    },
+    {
+      "key": "GET /ready",
+      "contract_id": "platform.ready.read.v1",
+      "owner": "api",
+      "stability": "internal",
+      "status": "shipped",
+      "evidence": "services/api/app/probes.py"
+    },
+    {
+      "key": "GET /redoc",
+      "contract_id": "platform.redoc.read.v1",
+      "owner": "api",
+      "stability": "internal",
+      "status": "shipped",
+      "evidence": "services/api/app/main.py"
+    },
+    {
+      "key": "GET /v1/agents",
+      "contract_id": "management.agents.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/agents.py"
+    },
+    {
+      "key": "GET /v1/agents/{agent_id}",
+      "contract_id": "management.agents.get.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/agents.py"
+    },
+    {
+      "key": "GET /v1/operator/agents",
+      "contract_id": "operator.agents.read.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_agents.py"
+    },
+    {
+      "key": "GET /v1/operator/agents/{agent_id}",
+      "contract_id": "operator.agents.get.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_agents.py"
+    },
+    {
+      "key": "GET /v1/operator/context",
+      "contract_id": "operator.context.read.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_overview.py"
+    },
+    {
+      "key": "GET /v1/operator/directives",
+      "contract_id": "operator.directives.read.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_directives.py"
+    },
+    {
+      "key": "GET /v1/operator/directives/{directive_id}",
+      "contract_id": "operator.directives.get.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_directives.py"
+    },
+    {
+      "key": "GET /v1/operator/events/stream",
+      "contract_id": "operator.events.stream.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_events.py"
+    },
+    {
+      "key": "GET /v1/operator/evidence/deletions",
+      "contract_id": "operator.evidence-deletions.read.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_evidence_deletions.py"
+    },
+    {
+      "key": "GET /v1/operator/evidence/summary",
+      "contract_id": "operator.evidence.summary.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_evidence.py"
+    },
+    {
+      "key": "GET /v1/operator/memories",
+      "contract_id": "operator.memories.read.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_memories.py"
+    },
+    {
+      "key": "GET /v1/operator/memories/{memory_id}",
+      "contract_id": "operator.memories.get.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_memories.py"
+    },
+    {
+      "key": "GET /v1/operator/overview",
+      "contract_id": "operator.overview.read.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_overview.py"
+    },
+    {
+      "key": "GET /v1/operator/platform/health",
+      "contract_id": "operator.platform.health.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/platform.py"
+    },
+    {
+      "key": "GET /v1/operator/session/me",
+      "contract_id": "operator.session.me.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/session.py"
+    },
+    {
+      "key": "GET /v1/operator/sessions",
+      "contract_id": "operator.sessions.read.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_sessions.py"
+    },
+    {
+      "key": "GET /v1/operator/sessions/{session_id}",
+      "contract_id": "operator.sessions.get.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_sessions.py"
+    },
+    {
+      "key": "GET /v1/operator/timeseries",
+      "contract_id": "operator.timeseries.read.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_timeseries.py"
+    },
+    {
+      "key": "GET /v1/operator/traces",
+      "contract_id": "operator.traces.read.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_traces.py"
+    },
+    {
+      "key": "GET /v1/operator/traces/runs/{run_id}",
+      "contract_id": "operator.traces-runs.get.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_traces.py"
+    },
+    {
+      "key": "GET /v1/operator/traces/{trace_id}",
+      "contract_id": "operator.traces.get.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/operator_traces.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}",
+      "contract_id": "management.organizations.get.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/organizations.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/budget-periods",
+      "contract_id": "management.budget-periods.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/billing.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/capture-policies",
+      "contract_id": "management.capture-policies.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/capture_policies.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/capture-policies/resolved",
+      "contract_id": "management.capture-policies.resolved.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/capture_policies.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/deletion-jobs/{job_id}",
+      "contract_id": "management.deletion-jobs.get.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/organizations.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/legal-holds",
+      "contract_id": "management.legal-holds.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/legal_holds.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/model-policies",
+      "contract_id": "management.model-policies.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/model_policies.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/model-policies/{policy_id}",
+      "contract_id": "management.model-policies.get.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/model_policies.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/providers",
+      "contract_id": "management.providers.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/providers.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/rate-cards",
+      "contract_id": "management.rate-cards.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/billing.py"
+    },
+    {
+      "key": "GET /v1/organizations/{org_id}/rate-limits",
+      "contract_id": "management.rate-limits.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/rate_limits.py"
+    },
+    {
+      "key": "GET /v1/tenant/ping",
+      "contract_id": "management.tenant.ping.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/tenant.py"
+    },
+    {
+      "key": "GET /v1/tokens",
+      "contract_id": "management.tokens.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/tokens.py"
+    },
+    {
+      "key": "GET /v1/tokens/{token_id}",
+      "contract_id": "management.tokens.get.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/tokens.py"
+    },
+    {
+      "key": "GET /v1/users",
+      "contract_id": "management.users.read.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/users.py"
+    },
+    {
+      "key": "GET /v1/users/{user_id}",
+      "contract_id": "management.users.get.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/users.py"
+    },
+    {
+      "key": "PATCH /v1/agents/{agent_id}",
+      "contract_id": "management.agents.update.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/agents.py"
+    },
+    {
+      "key": "PATCH /v1/organizations/{org_id}",
+      "contract_id": "management.organizations.update.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/organizations.py"
+    },
+    {
+      "key": "PATCH /v1/organizations/{org_id}/capture-policies/{policy_id}",
+      "contract_id": "management.capture-policies.update.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/capture_policies.py"
+    },
+    {
+      "key": "PATCH /v1/organizations/{org_id}/model-policies/{policy_id}",
+      "contract_id": "management.model-policies.update.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/model_policies.py"
+    },
+    {
+      "key": "PATCH /v1/organizations/{org_id}/rate-limits",
+      "contract_id": "management.rate-limits.update.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/rate_limits.py"
+    },
+    {
+      "key": "PATCH /v1/users/{user_id}",
+      "contract_id": "management.users.update.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/users.py"
+    },
+    {
+      "key": "POST /v1/agents",
+      "contract_id": "management.agents.create.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/agents.py"
+    },
+    {
+      "key": "POST /v1/agents/{agent_id}/activate",
+      "contract_id": "management.agents.activate.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/agents.py"
+    },
+    {
+      "key": "POST /v1/agents/{agent_id}/archive",
+      "contract_id": "management.agents.archive.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/agents.py"
+    },
+    {
+      "key": "POST /v1/agents/{agent_id}/pause",
+      "contract_id": "management.agents.pause.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/agents.py"
+    },
+    {
+      "key": "POST /v1/auth/step-up",
+      "contract_id": "management.auth.step-up.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/step_up.py"
+    },
+    {
+      "key": "POST /v1/operator/session/login",
+      "contract_id": "operator.session.login.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/session.py"
+    },
+    {
+      "key": "POST /v1/operator/session/logout",
+      "contract_id": "operator.session.logout.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/session.py"
+    },
+    {
+      "key": "POST /v1/operator/session/refresh",
+      "contract_id": "operator.session.refresh.v1",
+      "owner": "api",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/session.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/budget-periods",
+      "contract_id": "management.budget-periods.create.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/billing.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/capture-policies",
+      "contract_id": "management.capture-policies.create.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/capture_policies.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/legal-holds",
+      "contract_id": "management.legal-holds.create.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/legal_holds.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/legal-holds/{hold_id}/clear",
+      "contract_id": "management.legal-holds.clear.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/legal_holds.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/model-policies",
+      "contract_id": "management.model-policies.create.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/model_policies.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/providers",
+      "contract_id": "management.providers.create.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/providers.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/rate-cards",
+      "contract_id": "management.rate-cards.create.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/billing.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/rate-cards/{card_id}/versions",
+      "contract_id": "management.rate-cards.versions.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/billing.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/suspend",
+      "contract_id": "management.organizations.suspend.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/organizations.py"
+    },
+    {
+      "key": "POST /v1/organizations/{org_id}/usage/query",
+      "contract_id": "management.usage.query.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/usage_query.py"
+    },
+    {
+      "key": "POST /v1/tokens",
+      "contract_id": "management.tokens.create.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/tokens.py"
+    },
+    {
+      "key": "POST /v1/users",
+      "contract_id": "management.users.create.v1",
+      "owner": "api",
+      "stability": "stable",
+      "status": "shipped",
+      "evidence": "services/api/app/routers/users.py"
+    }
+  ],
+  "grpc_methods": [
+    {
+      "key": "ibex.auth.v1.AuthService.BeginTotpEnrollment",
+      "contract_id": "grpc.auth.begin-totp-enrollment.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.ConfirmTotpEnrollment",
+      "contract_id": "grpc.auth.confirm-totp-enrollment.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.ConsumeStepUp",
+      "contract_id": "grpc.auth.consume-step-up.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.CreateProviderCredential",
+      "contract_id": "grpc.auth.create-provider-credential.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.CreateStepUpToken",
+      "contract_id": "grpc.auth.create-step-up-token.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.CreateToken",
+      "contract_id": "grpc.auth.create-token.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.DeleteProviderCredential",
+      "contract_id": "grpc.auth.delete-provider-credential.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.GetProviderCredential",
+      "contract_id": "grpc.auth.get-provider-credential.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.IssueOperatorSession",
+      "contract_id": "grpc.auth.issue-operator-session.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.IssuePolicySnapshot",
+      "contract_id": "grpc.auth.issue-policy-snapshot.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.ListProviderCredentials",
+      "contract_id": "grpc.auth.list-provider-credentials.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.ListTokens",
+      "contract_id": "grpc.auth.list-tokens.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.RevokeOperatorSession",
+      "contract_id": "grpc.auth.revoke-operator-session.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.RevokeToken",
+      "contract_id": "grpc.auth.revoke-token.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.ValidateAgent",
+      "contract_id": "grpc.auth.validate-agent.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.ValidateOperatorSession",
+      "contract_id": "grpc.auth.validate-operator-session.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.auth.v1.AuthService.ValidateToken",
+      "contract_id": "grpc.auth.validate-token.v1",
+      "owner": "auth",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/auth/v1/auth.proto"
+    },
+    {
+      "key": "ibex.context.v1.ContextAssemblyService.AssembleContext",
+      "contract_id": "grpc.context.assemble-context.v1",
+      "owner": "context",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/context/v1/context.proto"
+    },
+    {
+      "key": "ibex.context.v1.ContextAssemblyService.RecordMemoryFeedback",
+      "contract_id": "grpc.context.record-memory-feedback.v1",
+      "owner": "context",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/context/v1/context.proto"
+    },
+    {
+      "key": "ibex.context.v1.ContextAssemblyService.SearchMemories",
+      "contract_id": "grpc.context.search-memories.v1",
+      "owner": "context",
+      "stability": "beta",
+      "status": "shipped",
+      "evidence": "packages/proto/proto/ibex/context/v1/context.proto"
+    }
+  ],
+  "mcp_tools": [
+    {
+      "key": "ibex-mcp-memory/get_memory_lineage",
+      "contract_id": "mcp.memory.get-memory-lineage.v1",
+      "server": "ibex-mcp-memory",
+      "owner": "memory",
+      "status": "shipped",
+      "evidence": "services/mcp-memory/mcp_tools.json"
+    },
+    {
+      "key": "ibex-mcp-memory/record_feedback",
+      "contract_id": "mcp.memory.record-feedback.v1",
+      "server": "ibex-mcp-memory",
+      "owner": "memory",
+      "status": "shipped",
+      "evidence": "services/mcp-memory/mcp_tools.json"
+    },
+    {
+      "key": "ibex-mcp-memory/search_memory",
+      "contract_id": "mcp.memory.search-memory.v1",
+      "server": "ibex-mcp-memory",
+      "owner": "memory",
+      "status": "shipped",
+      "evidence": "services/mcp-memory/mcp_tools.json"
+    },
+    {
+      "key": "ibex-mcp-memory/write_memory",
+      "contract_id": "mcp.memory.write-memory.v1",
+      "server": "ibex-mcp-memory",
+      "owner": "memory",
+      "status": "shipped",
+      "evidence": "services/mcp-memory/mcp_tools.json"
+    },
+    {
+      "key": "ibex-mcp-operator/budget.get",
+      "contract_id": "mcp.operator.budget-get.v1",
+      "server": "ibex-mcp-operator",
+      "owner": "operator",
+      "status": "shipped",
+      "evidence": "services/mcp-operator/mcp_tools.json"
+    },
+    {
+      "key": "ibex-mcp-operator/evidence.query",
+      "contract_id": "mcp.operator.evidence-query.v1",
+      "server": "ibex-mcp-operator",
+      "owner": "operator",
+      "status": "shipped",
+      "evidence": "services/mcp-operator/mcp_tools.json"
+    },
+    {
+      "key": "ibex-mcp-operator/run.get",
+      "contract_id": "mcp.operator.run-get.v1",
+      "server": "ibex-mcp-operator",
+      "owner": "operator",
+      "status": "shipped",
+      "evidence": "services/mcp-operator/mcp_tools.json"
+    },
+    {
+      "key": "ibex-mcp-operator/session.get",
+      "contract_id": "mcp.operator.session-get.v1",
+      "server": "ibex-mcp-operator",
+      "owner": "operator",
+      "status": "shipped",
+      "evidence": "services/mcp-operator/mcp_tools.json"
+    }
+  ],
+  "out_of_scope": {
+    "grpc": {
+      "reason": "gRPC request/response shapes are frozen by buf-breaking (W5.1) and tracked under P0-12; grpc_methods registers every rpc by name, and this object keeps the service-level index plus the accepted principal-context.v1 shape. Message shapes stay out of scope.",
+      "tracked_by": "P0-12",
+      "registered_services": [
+        {
+          "service": "ibex.auth.v1.AuthService",
+          "contract_id": "principal-context.v1",
+          "owner": "auth"
+        },
+        {
+          "service": "ibex.context.v1.ContextAssemblyService",
+          "contract_id": "principal-context.v1",
+          "owner": "context"
+        }
+      ],
+      "declared_out": []
+    },
+    "mcp_tools": {
+      "reason": "MCP tool names are registered in the top-level mcp_tools array; their schemas are versioned descriptors, and the descriptor diff plus its deprecation record remain the gate for schema change (W5.5).",
+      "tracked_by": "W5.5"
+    }
+  }
+}

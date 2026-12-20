@@ -4,9 +4,10 @@
     "checks": [
       { "context": "ci-gate-repo" },
       { "context": "ci-gate-go" },
-      { "context": "ci-gate-web" },
+      { "context": "ci-gate-site" },
       { "context": "ci-gate-security" },
       { "context": "ci-gate-python" },
+      { "context": "ci-gate-memory-benchmark" },
       { "context": "ci-gate-semgrep" },
       { "context": "gitleaks" },
       { "context": "semantic-pr-title" }

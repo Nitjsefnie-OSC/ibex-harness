@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Rick1330/ibex-harness/packages/pgtenant"
 	"github.com/google/uuid"
 )
 
@@ -110,7 +111,7 @@ func (l *PostgresLedger) Claim(ctx context.Context, p Principal, key, requestHas
 		return ClaimOutcome{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err = tx.ExecContext(ctx, `SELECT set_config('app.current_org_id', $1, true)`, p.OrgID.String()); err != nil {
+	if err = pgtenant.PinOrg(ctx, tx, p.OrgID); err != nil {
 		return ClaimOutcome{}, err
 	}
 	leaseArg := fmt.Sprintf("%f seconds", l.lease.Seconds())
@@ -130,9 +131,10 @@ func (l *PostgresLedger) Claim(ctx context.Context, p Principal, key, requestHas
 }
 
 func (l *PostgresLedger) insertOrLoad(ctx context.Context, tx *sql.Tx, p Principal, key, requestHash string) (ledgerRow, bool, error) {
-	// Static SQL; every request-controlled value is passed through QueryRowContext arguments.
+	leaseInterval := fmt.Sprintf("%f seconds", l.lease.Seconds())
+	// nosemgrep: go_sql_rule-concat-sqli -- the statement is insertLedgerSQL, a literal with $1-$5 placeholders; the only computed value is the lease interval from fmt.Sprintf, passed as the $5::interval bound argument, never concatenated into the SQL text.
 	row, err := scanLedgerRow(tx.QueryRowContext(ctx, insertLedgerSQL, // NOSONAR — static SQL with bound arguments.
-		p.OrgID, p.AgentID, key, requestHash, fmt.Sprintf("%f seconds", l.lease.Seconds())))
+		p.OrgID, p.AgentID, key, requestHash, leaseInterval))
 	if err == nil {
 		return row, true, nil
 	}
@@ -226,7 +228,7 @@ func (l *PostgresLedger) withClaimTx(ctx context.Context, claim ClaimToken, fn f
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.current_org_id', $1, true)`, claim.Principal.OrgID.String()); err != nil {
+	if err := pgtenant.PinOrg(ctx, tx, claim.Principal.OrgID); err != nil {
 		return err
 	}
 	if err := fn(tx); err != nil {

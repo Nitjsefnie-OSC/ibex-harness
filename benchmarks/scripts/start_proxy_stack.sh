@@ -1,10 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# Capability-login helpers. Sourcing the shared library keeps the benchmark on
+# the same fixed verifiers as the dev compose stack and every other harness:
+# roles and their verifiers are cluster-global, so a benchmark that provisioned
+# different values would invalidate a dev stack already connected on these.
+# shellcheck source=../../infra/scripts/lib/pgcapability.sh
+source "$ROOT_DIR/infra/scripts/lib/pgcapability.sh"
+
 BENCH_PROXY_PORT="${BENCH_PROXY_PORT:-18082}"
 AUTH_GRPC_PORT="${AUTH_GRPC_PORT:-9091}"
+# Owner DSN: migrations, the dev seed, and the capability-login provision step.
+# No application process uses it. AuthService and the proxy each connect as
+# their own capability login (see capability_dsn below).
 POSTGRES_DSN="${POSTGRES_DSN:-postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable}"
 REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379/0}"
+
+# Fixed capability verifiers from the shared library. They are not overridable:
+# an override is exactly how the benchmark used to diverge from the dev stack
+# and reprovision the cluster out from under a running worker.
+IBEX_AUTH_DB_PASSWORD="$(capability_password "$IBEX_AUTH_LOGIN")"
+IBEX_RUNTIME_DB_PASSWORD="$(capability_password "$IBEX_RUNTIME_LOGIN")"
+IBEX_WORKER_DB_PASSWORD="$(capability_password "$IBEX_WORKER_LOGIN")"
+IBEX_BOOTSTRAP_DB_PASSWORD="$(capability_password "$IBEX_BOOTSTRAP_LOGIN")"
+export IBEX_AUTH_DB_PASSWORD IBEX_RUNTIME_DB_PASSWORD \
+  IBEX_WORKER_DB_PASSWORD IBEX_BOOTSTRAP_DB_PASSWORD
 
 export IBEX_ENV=development
 export IBEX_LOG_LEVEL=ERROR
@@ -17,7 +39,6 @@ export IBEX_LLM_MODE="${IBEX_LLM_MODE:-mock}"
 export IBEX_DEV_TOKEN="${IBEX_DEV_TOKEN:-ibex_pat_00000000-0000-0000-0000-000000000004_LOCALDEVELOPMENTONLY}"
 export IBEX_DEV_AGENT_ID="${IBEX_DEV_AGENT_ID:-00000000-0000-0000-0000-000000000003}"
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SEED_ORG_ID="00000000-0000-0000-0000-000000000001"
 SEED_AGENT_ID="00000000-0000-0000-0000-000000000003"
 SEED_TOKEN_ID="00000000-0000-0000-0000-000000000004"
@@ -68,6 +89,8 @@ else
   verify_bench_seed
 fi
 
+provision_capability_logins "$POSTGRES_DSN"
+
 write_env_kv() {
   local key="$1"
   local val="$2"
@@ -90,7 +113,16 @@ write_env_kv "IBEX_LLM_MODE" "$IBEX_LLM_MODE" "$BENCH_PROXY_ENV_FILE"
 printf '%s\n' "$BENCH_PROXY_ENV_FILE" >"$ROOT_DIR/benchmarks/output/bench-proxy.env.path"
 export BENCH_PROXY_ENV_FILE
 
-go run ./services/auth/cmd/auth >/tmp/bench-auth.log 2>&1 &
+# Resolve both capability DSNs before backgrounding anything: a malformed
+# POSTGRES_DSN must stop the script here, not inside a detached process whose
+# only symptom is a dead readiness probe. normalize_psql_dsn keeps the libpq
+# scheme the Go binaries expect even when POSTGRES_DSN names an async driver.
+AUTH_POSTGRES_DSN="$(capability_dsn "$(normalize_psql_dsn "$POSTGRES_DSN")" "$IBEX_AUTH_LOGIN")"
+PROXY_POSTGRES_DSN="$(capability_dsn "$(normalize_psql_dsn "$POSTGRES_DSN")" "$IBEX_RUNTIME_LOGIN")"
+
+echo "auth connecting as ibex_auth"
+POSTGRES_DSN="$AUTH_POSTGRES_DSN" \
+  go run ./services/auth/cmd/auth >/tmp/bench-auth.log 2>&1 &
 echo $! >/tmp/bench-auth.pid
 
 export IBEX_PORT="${BENCH_PROXY_PORT}"
@@ -103,7 +135,9 @@ export IBEX_AUTH_VALIDATE_TIMEOUT="${IBEX_AUTH_VALIDATE_TIMEOUT:-5s}"
 export IBEX_RATE_LIMIT_DEFAULT_RPM="${IBEX_RATE_LIMIT_DEFAULT_RPM:-1000000}"
 export REDIS_URL
 
-go run ./services/proxy/cmd/proxy >/tmp/bench-proxy.log 2>&1 &
+echo "proxy connecting as ibex_runtime"
+POSTGRES_DSN="$PROXY_POSTGRES_DSN" \
+  go run ./services/proxy/cmd/proxy >/tmp/bench-proxy.log 2>&1 &
 echo $! >/tmp/bench-proxy.pid
 
 echo "starting auth and proxy (go run compile may take ~20-40s on CI)..."

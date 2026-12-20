@@ -63,8 +63,7 @@ ibex-harness/
     worker/                 # Python Celery — active Phase 3.5 worker
     context/                # Python — active Phase 3.5 context clients
     api/                    # Python FastAPI — shipped 4.A.1 foundations; D1/D2 reads mounted
-    console/                # Next.js — canonical operator UI; D2 metadata live slice
-    dashboard/              # compatibility-only 4.P.0 shell
+    console/                # Nuxt 4 + Nitro — canonical operator UI; core-tier live reads
 
   packages/                 # shared libraries + contracts
     proto/                  # protobuf source of truth
@@ -154,7 +153,7 @@ We run local dependencies via Compose:
 Expected command (bridge networking example):
 
 ```bash
-docker compose -f infra/compose/dev/docker-compose.yml up -d
+docker compose -f infra/compose/dev/docker-compose.yml --env-file infra/compose/dev/.env.example up -d
 ```
 
 Podman and restricted sandboxes are supported through the same command surface:
@@ -232,20 +231,30 @@ make mcp-conformance                # Streamable HTTP stub handshake evidence
 
 ### 4.4 Run services
 
-Recommended pattern: run infra in Docker, run services on host for fast iteration.
-
-Example (per-service):
+Recommended pattern: run infra and the configured Worker containers in Docker, run the remaining services on host for
+fast iteration. There is no single `make dev-stack` target; start each host service in its own terminal with explicit
+process environment variables. Services do not auto-load `.env` files.
 
 ```bash
-make dev-auth
-make dev-proxy
-make dev-memory
-make dev-context
-make dev-embedder
-make dev-worker
-make dev-api
-make dev-dashboard
+make compose-dev-up
+make db-migrate
+make db-seed          # fixed local org, user, agent, and PAT; never against a shared environment
 ```
+
+| Service | Command (from the repository root) | Port |
+|---|---|---|
+| AuthService | `IBEX_ENV=development POSTGRES_DSN=postgres://ibex:ibex@localhost:5432/ibex?sslmode=disable IBEX_PORT=8081 IBEX_GRPC_PORT=9091 go run ./services/auth/cmd/auth` | 8081 HTTP, 9091 gRPC |
+| Proxy | `IBEX_ENV=development IBEX_AUTH_GRPC_ADDR=127.0.0.1:9091 REDIS_URL=redis://localhost:6379/0 IBEX_AUTH_VALIDATE_TIMEOUT=2s go run ./services/proxy/cmd/proxy` | 8080 |
+| Management API | `cd services/api && uv sync --frozen --extra dev`, then `.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8010 --no-proxy-headers` | 8010 |
+| Memory | `cd services/memory && uv sync --group dev`, then `uv run --directory services/memory uvicorn app.main:app --host 127.0.0.1 --port 8005` | 8005 |
+| Embedder | `cd services/embedder && uv sync --frozen --extra dev`, then `IBEX_EMBEDDING_PROFILE=cpu .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8080` | 8080 |
+| Context | `bash infra/scripts/context-uv-sync.sh`, then `PYTHONPATH=packages/proto/gen/python services/context/.venv/bin/python -m app` | configured gRPC |
+| Worker / Worker Beat | Started by `make compose-dev-up` from `infra/compose/dev/docker-compose.yml` | 8006 metrics, 8007 enqueue |
+| Console | `pnpm --filter @ibex/console dev` | 3000 |
+
+Memory requires AuthService gRPC and the Embedder, plus PostgreSQL with pgvector and applied migrations. Console live
+reads require `IBEX_OPERATOR_API_ORIGIN` and an operator session cookie; without them the live surfaces fail closed.
+The Console is read-only and exposes no mutation routes.
 
 ### 4.5 Health checks
 
@@ -265,16 +274,20 @@ curl -s http://localhost:8080/health | jq
 
 ### 5.1 Environment variable rules
 
-- Use `.env.example` per service
-- Never commit `.env` files
-- Secrets must be injected via environment variables in dev, and via Vault/Secrets Manager in production
+- Use `.env.example` files as reference lists for host services; export the values into the service process environment.
+- The Go and Python services do not auto-load a `.env` file, so copying an example file alone has no effect. The Console
+  is the exception: `nuxt dev` in `services/console` loads that directory's `.env`.
+- The root Make targets automatically pass the appropriate Compose `.env.example` with `--env-file`. Compose also reads a
+  project `.env` for interpolation by default. `--env-file` selects the file, but an exported shell variable still wins
+  over the file, so the shell can decide which credentials reach a container.
+- Never commit `.env` files.
+- Secrets must be injected via environment variables in dev, and via Vault/Secrets Manager in production.
 
 ### 5.2 Precedence rules
 
 1. CLI flags
-2. Environment variables
-3. Local `.env` file (dev only)
-4. Defaults (safe defaults)
+2. Process environment variables
+3. Documented defaults (safe defaults)
 
 ### 5.3 Required variables (typical)
 

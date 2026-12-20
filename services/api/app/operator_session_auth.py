@@ -10,8 +10,9 @@ from fastapi import Request
 
 from app.auth.client import AuthFailedError, AuthUnavailableError
 from app.auth.session_refresh import AuthRPC, ValidatedSession, validate_operator_session
-from app.config import Settings
+from app.config import Settings, secret_or_none
 from app.errors import ApiError
+from app.rate_limit_enforcement import enforce_management_rate_limit
 from app.session_stub import (
     SESSION_KIND_ACCESS,
     SessionStubError,
@@ -44,7 +45,7 @@ def _access_cookie(request: Request, settings: Settings) -> str:
 def _require_operator_feature(settings: Settings) -> None:
     if not settings.operator_feature_enabled:
         raise ApiError(code=SERVICE_DEGRADED, message="operator feature disabled")
-    if not settings.jwt_hmac_secret and not settings.jwt_public_keys_pem:
+    if not secret_or_none(settings.jwt_hmac_secret) and not settings.jwt_public_keys_pem:
         raise ApiError(code=SERVICE_DEGRADED, message="session verification key not configured")
 
 
@@ -53,7 +54,7 @@ def _verified_local_session(raw: str, settings: Settings) -> OperatorSessionAuth
         claims = verify_token_opts(
             raw,
             TokenVerifyOpts(
-                secret=settings.jwt_hmac_secret,
+                secret=secret_or_none(settings.jwt_hmac_secret),
                 issuer=settings.jwt_issuer,
                 audience=settings.jwt_audience,
                 expect_kind=SESSION_KIND_ACCESS,
@@ -90,6 +91,7 @@ async def require_operator_session(request: Request) -> OperatorSessionAuthoriza
         authorization = _authorization_from_validated(claims)
     if not authorization.subject:
         raise ApiError(code=INVALID_TOKEN, message="missing session subject")
+    await enforce_management_rate_limit(request, authorization.org_id)
     request.state.ibex_session_org_id = str(authorization.org_id)
     request.state.ibex_session_sub = authorization.subject
     request.state.ibex_session_id = authorization.session_id
@@ -101,8 +103,9 @@ async def _validate_remote_session(raw: str, settings: Settings) -> ValidatedSes
         return await validate_operator_session(
             AuthRPC(
                 settings.auth_grpc_addr,
-                settings.auth_service_token or "",
+                secret_or_none(settings.auth_lifecycle_token) or "",
                 max(settings.auth_timeout_ms / 1000.0, 0.2),
+                settings.auth_grpc_ca_file or "",
             ),
             access_token=raw,
         )

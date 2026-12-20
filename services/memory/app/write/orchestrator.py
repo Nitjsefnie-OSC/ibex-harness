@@ -10,6 +10,7 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.config import resolve_embedding_identity
 from app.conflict.persist import apply_supersession_session
 from app.conflict.types import SupersedeApply
 from app.dedup.persist import (
@@ -48,12 +49,20 @@ from app.write.persist import (
 
 logger = logging.getLogger(__name__)
 
-_VALIDATION_ERRORS: dict[str, tuple[str, str | None]] = {
-    "content_empty": ("Content must not be empty", "content"),
-    "content_too_long": ("Content exceeds maximum length", "content"),
-    "agent_id_required": ("agent_id is required", "agent_id"),
-    "embedding_required": ("Embedding is required", None),
-}
+def _pipeline_validation_error(error: str) -> ValidationError:
+    if error == "content_empty":
+        return ValidationError(
+            "Content must not be empty", field="content", field_code=error
+        )
+    if error == "content_too_long":
+        return ValidationError(
+            "Content exceeds maximum length", field="content", field_code=error
+        )
+    if error == "agent_id_required":
+        return ValidationError("agent_id is required", field="agent_id", field_code=error)
+    if error == "embedding_required":
+        return ValidationError("Embedding is required", field=None, field_code=error)
+    return ValidationError("Invalid request", field=None, field_code=error)
 
 
 class MemoryWriteOrchestrator:
@@ -65,10 +74,14 @@ class MemoryWriteOrchestrator:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         after_commit: Callable[[WriteOutcome], Awaitable[None]] | None = None,
+        embedding_model: str | None = None,
     ) -> None:
         self._pipeline = pipeline
         self._factory = session_factory
         self._after_commit = after_commit
+        # Named, not assumed: a deployment on another embedding profile must record the
+        # generation it actually used. None falls back to the process configuration.
+        self._embedding_identity = resolve_embedding_identity(embedding_model)
 
     async def create(self, command: CreateMemoryCommand) -> WriteOutcome:
         ctx = await self._run_pipeline(command)
@@ -114,8 +127,7 @@ class MemoryWriteOrchestrator:
     def _raise_for_pipeline_ctx(self, ctx: WriteContext) -> None:
         if ctx.error is None:
             return
-        message, field = _VALIDATION_ERRORS.get(ctx.error, ("Invalid request", None))
-        raise ValidationError(message, field=field, field_code=ctx.error)
+        raise _pipeline_validation_error(ctx.error)
 
     async def _run_after_commit(self, outcome: WriteOutcome) -> None:
         if self._after_commit is None:
@@ -258,7 +270,7 @@ class MemoryWriteOrchestrator:
         embedding_tuple: tuple[float, ...] | None = None
         if ctx.embedding is not None:
             embedding_tuple = tuple(ctx.embedding)
-            embedding_model = "bge-m3"
+            embedding_model = self._embedding_identity
         return WriteOutcome(
             kind=WriteOutcomeKind.CREATED,
             memory=memory,

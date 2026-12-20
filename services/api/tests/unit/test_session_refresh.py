@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +16,7 @@ from app.auth.session_refresh import (
     ConsumeStepUpParams,
     RevokeSessionParams,
     _decode_string_field,
+    _identity,
     consume_step_up,
     encode_issue_with_refresh,
     issue_operator_session,
@@ -27,19 +29,14 @@ from app.auth.session_refresh_codec import (
     decode_string_fields,
     encode_string_fields,
 )
-
-
-def _proto_string(field_num: int, value: str) -> bytes:
-    raw = value.encode("utf-8")
-    return encode_varint((field_num << 3) | 2) + encode_varint(len(raw)) + raw
-
-
-def _proto_varint(field_num: int, value: int) -> bytes:
-    return encode_varint((field_num << 3) | 0) + encode_varint(value)
-
-
-def _rpc(addr: str = "127.0.0.1:50051", token: str = "", timeout: float = 5.0) -> AuthRPC:
-    return AuthRPC(addr, token, timeout)
+from tests.unit.session_refresh_test_support import (
+    _assert_rpc_raises,
+    _patch_channel,
+    _proto_string,
+    _proto_varint,
+    _rpc,
+    _session_token,
+)
 
 
 def test_encode_issue_with_refresh_multi_byte() -> None:
@@ -91,47 +88,21 @@ def test_decode_string_field_rejects_unsupported_wire() -> None:
         _decode_string_field(bytes([0x0F]), 1)
 
 
-def _patch_channel(stub: AsyncMock):
-    channel = MagicMock()
-    channel.unary_unary.return_value = stub
-
-    @asynccontextmanager
-    async def _cm(_addr: str):
-        yield channel
-
-    return patch("app.auth.session_refresh.grpc.aio.insecure_channel", side_effect=_cm)
-
-
-async def _assert_rpc_raises(
-    stub: AsyncMock,
-    awaitable,
-    exc_type: type[BaseException],
-    match: str,
-) -> BaseException:
-    """Await under channel patch with a single throwable in pytest.raises (S5914)."""
-    patcher = _patch_channel(stub)
-    patcher.start()
-    try:
-        with pytest.raises(exc_type, match=match) as caught:
-            await awaitable
-        return caught.value
-    finally:
-        patcher.stop()
-
-
 @pytest.mark.asyncio
 async def test_refresh_operator_session_success() -> None:
     resp = _proto_string(1, "access-rs") + _proto_string(2, "refresh-rs")
     stub = AsyncMock(return_value=resp)
     with _patch_channel(stub):
         pair = await refresh_operator_session(
-            _rpc("127.0.0.1:50051", "service-token"),
+            AuthRPC("127.0.0.1:50051", "lifecycle-token", issue_token="issue-token"),
             refresh_token="old-refresh",
         )
     assert pair.access_token == "access-rs"
     assert pair.refresh_token == "refresh-rs"
     stub.assert_awaited_once()
-    assert stub.await_args.kwargs["metadata"] == (("x-ibex-service-token", "service-token"),)
+    # Issuance presents only its own credential: the lifecycle token is refused
+    # on IssueOperatorSession, and the reverse (finding S04).
+    assert stub.await_args.kwargs["metadata"] == (("x-ibex-service-token", "issue-token"),)
 
 
 @pytest.mark.asyncio
@@ -275,7 +246,7 @@ async def test_lifecycle_rpc_clients() -> None:
     with _patch_channel(stub):
         claims = await validate_operator_session(
             _rpc("127.0.0.1:50051", "service-token"),
-            access_token="a",
+            access_token=_session_token(),
         )
         await revoke_operator_session(
             _rpc("127.0.0.1:50051", "service-token"),
@@ -283,7 +254,7 @@ async def test_lifecycle_rpc_clients() -> None:
                 session_id="sid",
                 family_id="fid",
                 access_jti="jti",
-                access_token="a",
+                access_token=_session_token(),
                 refresh_token="r",
             ),
         )
@@ -305,11 +276,15 @@ async def test_lifecycle_rpc_clients() -> None:
         1: "sid",
         2: "fid",
         3: "jti",
-        4: "a",
+        4: _session_token(),
         5: "r",
     }
     assert all(
-        call.kwargs["metadata"] == (("x-ibex-service-token", "service-token"),)
+        call.kwargs["metadata"]
+        == (
+            ("x-ibex-service-token", "service-token"),
+            ("x-ibex-expected-org", "org"),
+        )
         for call in stub.await_args_list
     )
 
@@ -325,7 +300,7 @@ async def test_validate_operator_session_defaults_omitted_proto3_permissions_to_
     with _patch_channel(AsyncMock(return_value=response)):
         claims = await validate_operator_session(
             _rpc("127.0.0.1:50051"),
-            access_token="access",
+            access_token=_session_token(),
         )
     assert claims.permissions == 0
 
@@ -346,7 +321,7 @@ async def test_validate_operator_session_rejects_each_missing_identity_claim(
     stub = AsyncMock(return_value=response)
     await _assert_rpc_raises(
         stub,
-        validate_operator_session(_rpc("127.0.0.1:50051"), access_token="access"),
+        validate_operator_session(_rpc("127.0.0.1:50051"), access_token=_session_token()),
         AuthUnavailableError,
         "incomplete claims",
     )
@@ -357,7 +332,7 @@ async def test_validate_operator_session_maps_malformed_wire_to_unavailable() ->
     stub = AsyncMock(return_value=b"\x0f")
     await _assert_rpc_raises(
         stub,
-        validate_operator_session(_rpc("127.0.0.1:50051"), access_token="access"),
+        validate_operator_session(_rpc("127.0.0.1:50051"), access_token=_session_token()),
         AuthUnavailableError,
         "codec error",
     )
@@ -377,7 +352,7 @@ async def test_validate_operator_session_maps_auth_service_errors(code, expected
     stub = AsyncMock(side_effect=grpc.aio.AioRpcError(code, details="failure"))
     await _assert_rpc_raises(
         stub,
-        validate_operator_session(_rpc("127.0.0.1:50051"), access_token="access"),
+        validate_operator_session(_rpc("127.0.0.1:50051"), access_token=_session_token()),
         expected,
         message,
     )
@@ -388,7 +363,7 @@ async def test_validate_operator_session_maps_timeout_to_unavailable() -> None:
     stub = AsyncMock(side_effect=TimeoutError())
     await _assert_rpc_raises(
         stub,
-        validate_operator_session(_rpc("localhost:50051", "", 0.01), access_token="access"),
+        validate_operator_session(_rpc("localhost:50051", "", 0.01), access_token=_session_token()),
         AuthUnavailableError,
         "timeout",
     )
@@ -421,7 +396,7 @@ async def test_consume_step_up_omits_zero_permission_wire_field() -> None:
 
 
 @pytest.mark.asyncio
-async def test_issue_operator_session_sends_pat_and_service_metadata() -> None:
+async def test_issue_operator_session_sends_pat_metadata_only() -> None:
     stub = AsyncMock(return_value=_proto_string(1, "access") + _proto_string(2, "refresh"))
     with _patch_channel(stub):
         pair = await issue_operator_session(
@@ -433,7 +408,6 @@ async def test_issue_operator_session_sends_pat_and_service_metadata() -> None:
     assert stub.await_args.args == (b"",)
     assert stub.await_args.kwargs["metadata"] == (
         ("authorization", "Bearer ibex_pat_private"),
-        ("x-ibex-service-token", "service-token"),
     )
 
 
@@ -458,6 +432,33 @@ async def test_issue_operator_session_rejects_untrusted_insecure_target_before_d
     rpc = _rpc("auth.example.com:50051")
     with pytest.raises(ValueError, match="refusing target"):
         await issue_operator_session(rpc, pat="pat")
+
+
+@pytest.mark.asyncio
+async def test_issue_operator_session_forwards_ca_file_to_the_channel_factory() -> None:
+    stub = AsyncMock(return_value=_proto_string(1, "access") + _proto_string(2, "refresh"))
+    calls: list[tuple[str, str]] = []
+
+    @asynccontextmanager
+    async def _cm(addr: str, ca_file: str = ""):
+        calls.append((addr, ca_file))
+        channel = MagicMock()
+        channel.unary_unary.return_value = stub
+        yield channel
+
+    with patch("app.auth.session_refresh.open_auth_channel", side_effect=_cm):
+        # A public host is permitted once TLS verifies AuthService (ADR-0097 §4).
+        pair = await issue_operator_session(
+            AuthRPC(
+                "auth.example.com:50051",
+                "service-token",
+                5.0,
+                "/etc/ibex/auth-ca.pem",
+            ),
+            pat="pat",
+        )
+    assert pair.access_token == "access"
+    assert calls == [("auth.example.com:50051", "/etc/ibex/auth-ca.pem")]
 
 
 @pytest.mark.parametrize("field_num", [1, 2])
@@ -493,4 +494,112 @@ async def test_issue_operator_session_timeout_maps_to_unavailable() -> None:
         issue_operator_session(_rpc("127.0.0.1:50051", "", 0.01), pat="pat"),
         AuthUnavailableError,
         "issue timeout",
+    )
+
+
+@pytest.mark.asyncio
+async def test_missing_ca_file_maps_to_auth_unavailable() -> None:
+    rpc = AuthRPC(
+        "127.0.0.1:50051",
+        "",
+        1.0,
+        ca_file="/nonexistent/ibex-auth-ca.pem",
+    )
+    with pytest.raises(AuthUnavailableError, match="CA"):
+        await refresh_operator_session(rpc, refresh_token="refresh")
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_call_asserts_the_session_org() -> None:
+    """Finding S04: the lifecycle credential alone must not name the org."""
+    response = (
+        _proto_string(1, "subject")
+        + _proto_string(2, "org-a")
+        + _proto_string(4, "sid")
+        + _proto_string(5, "jti")
+    )
+    stub = AsyncMock(return_value=response)
+    with _patch_channel(stub):
+        await validate_operator_session(
+            _rpc("127.0.0.1:50051", "lifecycle-token"),
+            access_token=_session_token("org-a"),
+        )
+    assert stub.await_args.kwargs["metadata"] == (
+        ("x-ibex-service-token", "lifecycle-token"),
+        ("x-ibex-expected-org", "org-a"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_call_without_an_org_is_refused_before_the_rpc() -> None:
+    stub = AsyncMock(return_value=b"")
+    await _assert_rpc_raises(
+        stub,
+        consume_step_up(
+            _rpc("127.0.0.1:50051", "lifecycle-token"),
+            ConsumeStepUpParams(
+                token="step",
+                subject="subject",
+                org_id="",
+                session_id="sid",
+                action="operator.export",
+            ),
+        ),
+        AuthFailedError,
+        "expected org",
+    )
+    stub.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_validate_operator_session_refuses_an_unreadable_token() -> None:
+    stub = AsyncMock(return_value=b"")
+    await _assert_rpc_raises(
+        stub,
+        validate_operator_session(
+            _rpc("127.0.0.1:50051", "lifecycle-token"),
+            access_token="not-a-jwt",
+        ),
+        AuthFailedError,
+        "unreadable",
+    )
+    stub.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_validate_operator_session_refuses_a_token_without_an_org() -> None:
+    token = f"e30.{base64.urlsafe_b64encode(b'{}').rstrip(b'=').decode()}.sig"
+    stub = AsyncMock(return_value=b"")
+    await _assert_rpc_raises(
+        stub,
+        validate_operator_session(
+            _rpc("127.0.0.1:50051", "lifecycle-token"),
+            access_token=token,
+        ),
+        AuthFailedError,
+        "no org",
+    )
+    stub.assert_not_awaited()
+
+
+def test_identity_serializer_passes_protobuf_bytes_through() -> None:
+    """The codec owns encoding, so the transport serializer must not re-encode."""
+    payload = _proto_string(1, "access")
+    assert _identity(payload) == payload
+
+
+def test_decode_int64_field_skips_a_preceding_varint_field() -> None:
+    buf = _proto_varint(2, 5) + _proto_varint(3, 9)
+    assert decode_int64_field(buf, 3) == 9
+    assert decode_int64_field(buf, 4) is None
+
+
+@pytest.mark.asyncio
+async def test_issue_operator_session_maps_transient_error_to_unavailable() -> None:
+    stub = AsyncMock(side_effect=grpc.aio.AioRpcError(grpc.StatusCode.UNAVAILABLE, details="boom"))
+    await _assert_rpc_raises(
+        stub,
+        issue_operator_session(_rpc("127.0.0.1:50051"), pat="pat"),
+        AuthUnavailableError,
+        "unavailable",
     )

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app import main
 from app.agent_verifier import AllowAllAgentVerifier
 from app.audit import MemoryAuditSink
 from app.auth import StaticTokenValidator, ValidateResult
@@ -50,6 +52,19 @@ def _settings(**overrides: object) -> Settings:
     }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]
+
+
+def _capture_build_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Patch build_mcp_server so a test can assert the kwargs create_app forwards."""
+    captured: dict[str, Any] = {}
+    real_build = main.build_mcp_server
+
+    def spy(wiring: Any, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return real_build(wiring, **kwargs)
+
+    monkeypatch.setattr(main, "build_mcp_server", spy)
+    return captured
 
 
 def test_create_app_warns_when_memory_url_unset(caplog: pytest.LogCaptureFixture) -> None:
@@ -127,3 +142,59 @@ def test_create_app_closes_owned_redis_limiter() -> None:
         assert client.get("/health").status_code == 200
         assert isinstance(application.state.mcp.rate_limiter, RedisMcpLimiter)
     # Lifespan exit path closes owned RedisMcpLimiter (no exception).
+
+
+def test_create_app_passes_the_configured_allow_list_to_the_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P1-14: the config field is only useful if create_app forwards it. The unit
+    # tests on _transport_security cannot see a missing argument here, and the
+    # symptom of one is production answering 421 to every request.
+    captured = _capture_build_kwargs(monkeypatch)
+    application = create_app(
+        settings=_settings(
+            env="production",
+            redis_url="redis://redis:6379/0",
+            auth_grpc_ca_file="/etc/ibex/auth-grpc-ca.pem",
+            resource_url="https://mcp.example.com/mcp",
+            auth_server_url="https://auth.example.com",
+            allowed_hosts="mcp.example.com,mcp.example.com:8443",
+            allowed_origins="https://console.example.com",
+        ),
+        deps=_deps(),
+    )
+    with TestClient(application) as client:
+        assert client.get("/health").status_code == 200
+    assert captured["allow_test_hosts"] is False
+    assert captured["allowed_hosts"] == ("mcp.example.com", "mcp.example.com:8443")
+    assert captured["allowed_origins"] == ("https://console.example.com",)
+
+
+def test_create_app_keeps_dns_rebinding_protection_on_in_staging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Staging already requires Redis and the AuthService CA, so it is a protected
+    # profile. Accepting the SDK's test hosts there turned DNS-rebinding
+    # protection off in exactly the environment it exists to cover.
+    captured = _capture_build_kwargs(monkeypatch)
+    application = create_app(
+        settings=_settings(
+            env="staging",
+            redis_url="redis://redis:6379/0",
+            auth_grpc_ca_file="/etc/ibex/auth-grpc-ca.pem",
+        ),
+        deps=_deps(),
+    )
+    with TestClient(application) as client:
+        assert client.get("/health").status_code == 200
+    assert captured["allow_test_hosts"] is False
+
+
+def test_http_entrypoint_refuses_a_stdio_declaration() -> None:
+    # S11: declaring stdio does not remove this module's HTTP bind; only the
+    # stdio entrypoint avoids a socket. A process routed here must fail closed
+    # rather than serve the development posture on the bound host.
+    settings = _settings(transport="stdio", allow_stdio=True)
+    deps = _deps()
+    with pytest.raises(ValueError, match="app.stdio_main"):
+        create_app(settings=settings, deps=deps)

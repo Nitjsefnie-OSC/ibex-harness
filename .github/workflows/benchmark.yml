@@ -43,7 +43,12 @@ jobs:
       contents: read
     outputs:
       # PRs and main pushes: proxy/auth/packages/benchmarks (skip docs-only).
-      run_benchmarks: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (steps.detect.outputs.benchmarks == 'true' || steps.detect.outputs.go == 'true')) || (github.event_name == 'push' && (steps.detect.outputs.benchmarks == 'true' || steps.detect.outputs.go == 'true')) }}
+      # Dependabot branches live inside this repository, so `head.repo == github.repository`
+      # is true for them, but GitHub withholds repository secrets from `dependabot[bot]`
+      # runs. The collector's bot App credentials are therefore absent and the job fails
+      # instead of skipping. Benchmarking a dependency bump is not required: the bump's
+      # signal is the test suite, not a proxy p99.
+      run_benchmarks: ${{ github.actor != 'dependabot[bot]' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (steps.detect.outputs.benchmarks == 'true' || steps.detect.outputs.go == 'true')) || (github.event_name == 'push' && (steps.detect.outputs.benchmarks == 'true' || steps.detect.outputs.go == 'true'))) }}
       bench_profile: ${{ steps.profile.outputs.bench_profile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,7 +88,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -91,18 +96,30 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Run Go benchmark pipeline unit tests
         run: go test ./benchmarks/go/...
 
+      # G02: test_check_reproducibility skips its schema assertions when jsonschema is
+      # absent, so this job used to pass while validating nothing. IBEX_REQUIRE_JSONSCHEMA
+      # turns that skip into a failure instead of a silent pass.
+      - name: Provision hash-locked jsonschema for the pipeline tests
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --no-cache-dir \
+            --only-binary :all: --require-hashes \
+            -r .github/requirements/jsonschema.txt
+
       - name: Run Python benchmark pipeline unit tests
+        env:
+          IBEX_REQUIRE_JSONSCHEMA: "1"
         run: python benchmarks/scripts/test_pipeline.py
 
       - name: Validate published benchmark data on main
@@ -144,7 +161,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       redis:
-        image: redis:7
+        image: redis:7.4.2@sha256:fbdbaea47b9ae4ecc2082ecdb4e1cea81e32176ffb1dcf643d422ad07427e5d9
         ports:
           - 6379:6379
         options: >-
@@ -154,7 +171,7 @@ jobs:
           --health-retries 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -163,11 +180,11 @@ jobs:
           persist-credentials: false
 
       - id: setup_go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -368,7 +385,7 @@ jobs:
         run: bash benchmarks/scripts/stop_proxy_stack.sh
 
       - name: Upload benchmark data artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-data
           path: |
@@ -387,7 +404,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -406,7 +423,7 @@ jobs:
           git fetch origin "${BENCHMARK_BASE_REF}"
 
       - name: Download benchmark data artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: benchmark-data
           path: benchmarks/output
@@ -434,7 +451,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 

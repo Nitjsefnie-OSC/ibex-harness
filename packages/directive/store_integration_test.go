@@ -10,6 +10,7 @@ import (
 	"time"
 
 	migratepg "github.com/Rick1330/ibex-harness/infra/migrations/postgres"
+	"github.com/Rick1330/ibex-harness/infra/testing/testutil"
 	"github.com/Rick1330/ibex-harness/packages/directive"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
@@ -77,6 +78,7 @@ func resetIntegrationSchema(t *testing.T, db *sql.DB) {
 	_, _ = db.ExecContext(ctx, `DROP SCHEMA IF EXISTS ibex_billing CASCADE`)
 	_, _ = db.ExecContext(ctx, `DROP SCHEMA IF EXISTS ibex_core CASCADE`)
 	_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS schema_migrations`)
+	testutil.ResetCapabilityRoles(ctx, db)
 	_, _ = db.ExecContext(ctx, `DROP ROLE IF EXISTS ibex_app`)
 }
 
@@ -127,8 +129,10 @@ func insertSeededDirective(ctx context.Context, tx *sql.Tx, seed agentDirectiveS
 	if err := tx.QueryRowContext(ctx, seedInsertDirectiveSQL, ids.orgID, ids.agentID).Scan(&ids.directiveID); err != nil {
 		return err
 	}
+	contentHash := "hash-" + seed.content
+	// nosemgrep: go_sql_rule-concat-sqli -- test fixture: the statement is a literal with $n placeholders and every flagged value is a bound argument.
 	if err := tx.QueryRowContext(ctx, seedInsertVersionSQL,
-		ids.directiveID, ids.orgID, seed.content, "hash-"+seed.content).Scan(&ids.versionID); err != nil {
+		ids.directiveID, ids.orgID, seed.content, contentHash).Scan(&ids.versionID); err != nil {
 		return err
 	}
 	return activateSeededVersion(ctx, tx, ids)
@@ -155,9 +159,6 @@ func withServiceAccount(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error)
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.is_service_account', 'true', true)`); err != nil {
-		return err
-	}
 	if err := fn(tx); err != nil {
 		return err
 	}

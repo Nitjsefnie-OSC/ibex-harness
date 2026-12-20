@@ -204,7 +204,7 @@ async def test_factory_inner_callbacks_invoked() -> None:
                 embed=embed,
             )
         )
-        exact_stage = pipeline._stages[2]
+        exact_stage = next(s for s in pipeline._stages if s.name == "exact_dedup")
         ctx = WriteContext(
             org_id=org_id,
             agent_id=agent_id,
@@ -215,7 +215,7 @@ async def test_factory_inner_callbacks_invoked() -> None:
         lookup_mock.assert_awaited()
         bump_mock.assert_awaited()
 
-        conflict_stage = pipeline._stages[5]
+        conflict_stage = next(s for s in pipeline._stages if s.name == "conflict")
         ctx.near_duplicate_candidates = [uuid4()]
         await conflict_stage.process(ctx)
         load_mock.assert_awaited()
@@ -325,7 +325,7 @@ def test_main_auth_not_ready() -> None:
         patch("app.main.PgVectorStore", return_value=MagicMock()),
         patch("app.main.PiiService", return_value=MagicMock()),
         patch("app.main.build_write_orchestrator", return_value=MagicMock()),
-        patch("app.main._postgres_ready", AsyncMock(return_value=True)),
+        patch("app.probes.postgres_ready", AsyncMock(return_value=True)),
     ):
         app = create_app(settings=settings, validator=validator)
         with TestClient(app) as client:
@@ -335,7 +335,7 @@ def test_main_auth_not_ready() -> None:
 
 
 def test_http_error_for_write_reraises_unknown() -> None:
-    from app.routers.memory_write_support import http_error_for_write
+    from app.routers.memory_write_errors import http_error_for_write
 
     err = ValueError("nope")
     with pytest.raises(ValueError, match="nope"):
@@ -343,7 +343,7 @@ def test_http_error_for_write_reraises_unknown() -> None:
 
 
 def test_http_error_for_write_maps_embedding() -> None:
-    from app.routers.memory_write_support import http_error_for_write
+    from app.routers.memory_write_errors import http_error_for_write
 
     exc = http_error_for_write(EmbeddingServiceError("down"))
     assert exc.status_code == 503
@@ -354,7 +354,7 @@ def test_http_error_for_write_maps_embedding() -> None:
 async def test_begin_idempotency_conflict_and_in_progress() -> None:
     from ibex_idempotency import KIND_CONFLICT, KIND_IN_PROGRESS, ClaimOutcome
 
-    from app.routers.memory_write_support import Principal, begin_idempotency
+    from app.routers.memory_write_idempotency import Principal, begin_idempotency
 
     ledger = AsyncMock()
     ledger.claim = AsyncMock(return_value=ClaimOutcome(kind=KIND_CONFLICT))

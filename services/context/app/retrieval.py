@@ -32,6 +32,7 @@ Do not modify context.proto in this milestone.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -50,13 +51,25 @@ from app.clients.memory import (
     MemoryHitPayload,
     MemoryHttpClient,
     MemoryHttpError,
+    MemoryHttpForbidden,
     MemoryHttpTimeout,
     SearchMemoriesRequest,
 )
 from app.config import ContextSettings
 
+logger = logging.getLogger(__name__)
+
 BranchStatus = Literal["success", "timeout", "error"]
 SourceName = Literal["directive", "hot", "cold"]
+
+# Branch detail for a hit whose tenant disagrees with the verified principal.
+MEMORY_TENANT_MISMATCH: str = "memory_tenant_mismatch"
+
+# Branch detail for a memory read the memory service itself refused (HTTP 403):
+# the org the assembly sent does not match the token's org, or the token lacks
+# memory:read. Either way the branch produced no usable answer, and reporting it
+# as an error is what turns silent under-retrieval into a visible one.
+MEMORY_FORBIDDEN: str = "memory_forbidden"
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +97,7 @@ class MemoryHit:
     similarity: float
     rank: int
     source: str
+    conflict_groups: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +241,7 @@ class ParallelRetriever:
         )
         return await self._memory_branch(
             name=name,
+            request=request,
             timeout_ms=timeout_ms,
             fetch=lambda timeout_s: self._fetch_memories(name, request, timeout_s),
         )
@@ -240,6 +255,7 @@ class ParallelRetriever:
         if name == "hot":
             return self._memory.get_hot_memories(
                 HotMemoriesRequest(
+                    org_id=request.org_id,
                     agent_id=request.agent_id,
                     timeout_seconds=timeout_s,
                     limit=request.hot_limit,
@@ -248,6 +264,7 @@ class ParallelRetriever:
             )
         return self._memory.search_memories(
             SearchMemoriesRequest(
+                org_id=request.org_id,
                 agent_id=request.agent_id,
                 query=request.query,
                 timeout_seconds=timeout_s,
@@ -260,22 +277,48 @@ class ParallelRetriever:
         self,
         *,
         name: SourceName,
+        request: RetrievalRequest,
         timeout_ms: float,
         fetch,
     ) -> _BranchResult:
+        """Fetch one source's memories within its own deadline.
+
+        Every outcome is a ``_BranchResult``: a timeout, a transport error and a
+        cancelled sibling all become a non-raising result, because context
+        assembly is fail-open (ADR-0071, ADR-0096). The caller merges whatever
+        arrived.
+        """
         timeout_s = timeout_ms / 1000.0
         started = time.perf_counter()
         try:
             hits = await asyncio.wait_for(fetch(timeout_s), timeout=timeout_s)
         except TimeoutError:
             return _timeout_memories(name, started, f"{name}_timeout")
-        except MemoryHttpTimeout:
-            return _timeout_memories(name, started, f"{name}_http_timeout")
         except MemoryHttpError as exc:
+            # One handler for the whole memory HTTP path, dispatched by type.
+            # ``MemoryHttpTimeout`` and ``MemoryHttpForbidden`` are siblings:
+            # both derive directly from ``MemoryHttpError`` and neither derives
+            # from the other, so the order of the checks below cannot shadow an
+            # outcome.
+            if isinstance(exc, MemoryHttpForbidden):
+                # Memory refused the call for this org: the assembly would
+                # otherwise look successful with zero hits, which is the
+                # under-retrieval this detail exists to expose. Log the branch
+                # and status only — no org id, no token, no content.
+                logger.warning(
+                    "context_memory_forbidden source=%s status=%s",
+                    name,
+                    exc.status_code,
+                )
+                return _error_memories(name, started, MEMORY_FORBIDDEN)
+            # A memory HTTP timeout carries no status code but is still a timeout
+            # outcome, not an error, so it keeps its own detail and its own shape.
+            if isinstance(exc, MemoryHttpTimeout):
+                return _timeout_memories(name, started, f"{name}_http_timeout")
             return _error_memories(name, started, str(exc))
         except Exception as exc:  # noqa: BLE001 — fail-open
             return _error_memories(name, started, type(exc).__name__)
-        return _success_memories(name, started, hits)
+        return _success_memories(name, started, hits, request)
 
 
 def _directive_from_payload(payload: DirectivePayload) -> ResolvedDirective:
@@ -297,6 +340,7 @@ def _hit_from_payload(payload: MemoryHitPayload) -> MemoryHit:
         similarity=payload.similarity,
         rank=payload.rank,
         source=payload.source,
+        conflict_groups=payload.conflict_groups,
     )
 
 
@@ -304,12 +348,40 @@ def _success_memories(
     name: SourceName,
     started: float,
     hits: list[MemoryHitPayload],
+    request: RetrievalRequest,
 ) -> _BranchResult:
+    """Accept a branch only when every hit belongs to the requesting principal.
+
+    ADR-0096 H2: memory content is injected into a model prompt, so a hit from
+    another tenant is a cross-tenant injection path even when the memory
+    service answered the call. One foreign hit fails the whole branch; nothing
+    from it is packed. Content is never logged.
+    """
+    foreign = _foreign_hit(hits, request)
+    if foreign is not None:
+        logger.warning(
+            "context_memory_tenant_mismatch source=%s memory_id=%s",
+            name,
+            foreign.memory_id,
+        )
+        return _error_memories(name, started, MEMORY_TENANT_MISMATCH)
     return _BranchResult(
         name=name,
         outcome=BranchOutcome("success", (time.perf_counter() - started) * 1000.0),
         memories=tuple(_hit_from_payload(h) for h in hits),
     )
+
+
+def _foreign_hit(
+    hits: Sequence[MemoryHitPayload],
+    request: RetrievalRequest,
+) -> MemoryHitPayload | None:
+    expected_org = str(request.org_id)
+    expected_agent = str(request.agent_id)
+    for hit in hits:
+        if hit.org_id != expected_org or hit.agent_id != expected_agent:
+            return hit
+    return None
 
 
 def _timeout_memories(name: SourceName, started: float, detail: str) -> _BranchResult:

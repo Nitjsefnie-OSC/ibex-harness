@@ -1,16 +1,18 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ibex-mcp-memory"
 version = "0.1.0"
+license = "Apache-2.0"
 description = "IBEX Harness MCP memory resource server (G6.M1 skeleton — stub tools)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
   "authclient",
   "mcp-runtime",
+  "mcp-tool-descriptors",
   "fastapi>=0.115.0",
   "uvicorn[standard]>=0.30.0",
   "pydantic>=2.0.0",
@@ -54,6 +56,7 @@ omit = ["app/stdio_main.py"]
 [tool.uv.sources]
 authclient = { path = "../../packages/authclient" }
 mcp-runtime = { path = "../../packages/mcp_runtime" }
+mcp-tool-descriptors = { path = "../../packages/mcp_tool_descriptors" }
 
 [dependency-groups]
 dev = [
