@@ -1,0 +1,60 @@
+name: OSC Redis close-test flake evidence
+
+# Fork-only dispatch: repeats the sessionjwt ErrorsAfterClose tests of target_ref
+# (an upstream main commit) in parallel processes, first with the runner's normal
+# ephemeral port range, then with a narrow one, and counts the failures. A high
+# count in the second stage shows that port reuse is the cause. Not upstream CI.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git branch, tag, or 40-character commit SHA to validate'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  jti-flake-evidence:
+    name: jti-flake-evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          persist-credentials: false
+      - name: Provenance
+        shell: bash
+        run: |
+          echo "checked-out SHA: $(git rev-parse HEAD)"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Repeat the tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -c -o "$RUNNER_TEMP/jti.test" ./services/auth/internal/sessionjwt
+          cd services/auth/internal/sessionjwt
+          stage() {
+            local name="$1" procs="$2" count="$3" out="$RUNNER_TEMP/$1" i
+            mkdir -p "$out"
+            for i in $(seq "$procs"); do
+              timeout 420 "$RUNNER_TEMP/jti.test" -test.run '^TestRedisJTIStore_' -test.count="$count" \
+                -test.parallel=16 -test.v > "$out/$i.log" 2>&1 &
+            done
+            wait || true
+            local ran failed
+            ran="$(cat "$out"/*.log | grep -cE '^--- (PASS|FAIL): .*ErrorsAfterClose' || true)"
+            failed="$(cat "$out"/*.log | grep -cE "_test.go:[0-9]+: expected error$" || true)"
+            echo "STAGE $name: $failed failed of $ran ErrorsAfterClose runs" | tee -a "$GITHUB_STEP_SUMMARY"
+            cat "$out"/*.log | grep -E '^--- FAIL|_test.go:[0-9]+: ' | sed 's/ ([0-9.]*s)//' | sort | uniq -c | head -30 || true
+          }
+          echo "port range: $(cat /proc/sys/net/ipv4/ip_local_port_range)"
+          stage normal-range 24 60
+          sudo sysctl -w net.ipv4.ip_local_port_range="40000 42999"
+          stage narrow-range 24 20
