@@ -1,0 +1,225 @@
+name: OSC license tool evidence
+
+# Fork-only dispatch: compares the license tool of base_ref with the one of
+# target_ref on the target_ref tree: linked modules, reachability, the real
+# check, the check with each allowed license removed, small fixture modules with
+# a forbidden, missing and mixed license, and the canonical and recursive OSV
+# scans. Not part of upstream CI.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git branch, tag, or 40-character commit SHA to validate'
+        required: true
+        type: string
+      base_ref:
+        description: 'Commit SHA of the upstream base to compare with'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osc-adv-1447-${{ github.repository }}-${{ inputs.target_ref }}
+  cancel-in-progress: true
+
+jobs:
+  license-tool-evidence:
+    name: license-tool-evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      OUT: ${{ github.workspace }}/out
+      GOVULNCHECK_VERSION: v1.11.0
+      OSV_VERSION: v2.6.0
+      OSV_SHA256: ca69b3d3cd08f889a49dc0a383122f71cc528b83803671df5fd874d97485b108
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.base_ref }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          path: head
+          persist-credentials: false
+      - name: Provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          echo "tested_target_ref=${{ inputs.target_ref }}"
+          echo "base SHA: $(git -C base rev-parse HEAD)"
+          echo "checked-out SHA: $(git -C head rev-parse HEAD)"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: head/go.mod
+          cache: false
+      - uses: ./head/.github/actions/setup-buf
+      - name: Generate protobuf stubs
+        working-directory: head/packages/proto
+        run: buf generate
+      - name: Install both license tools with each tree's own installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          for side in base head; do
+            pkg="$(grep -oE 'install-go-ci-tool\.sh github\.com/google/go-licenses[^ ]*' "$side/.github/workflows/ci.yml" | awk '{print $2}')"
+            echo "$side installs $pkg"
+            GITHUB_PATH='' GOBIN="$RUNNER_TEMP/$side-bin" \
+              TOOLS_MOD_DIR="$GITHUB_WORKSPACE/$side/.github/tools/licenses" \
+              bash "$side/.github/scripts/install-go-ci-tool.sh" "$pkg"
+            ls "$RUNNER_TEMP/$side-bin"
+            echo "::group::modules linked into the $side binary"
+            go version -m "$RUNNER_TEMP/$side-bin/go-licenses" | tee "$OUT/$side-binary-modules.txt"
+            echo "::endgroup::"
+          done
+          echo "legacy modules linked into each binary (count):"
+          grep -cE 'go-git|x/crypto' "$OUT/base-binary-modules.txt" || true
+          grep -cE 'go-git|x/crypto' "$OUT/head-binary-modules.txt" || true
+      - name: Module tidiness and legacy modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          for side in base head; do
+            (
+              cd "$side/.github/tools/licenses"
+              go mod tidy
+              if git diff --exit-code -- go.mod go.sum; then echo "$side tidy: clean"; else echo "$side tidy: DIRTY"; [ "$side" = base ]; fi
+              go mod verify
+              for m in gopkg.in/src-d/go-git.v4 golang.org/x/crypto golang.org/x/crypto/openpgp golang.org/x/net; do
+                echo "--- $side: go mod why -m $m"
+                go mod why -m "$m"
+              done
+            )
+          done
+          ! grep -nE 'go-git|x/crypto' head/.github/tools/licenses/go.mod
+      - name: Reachability (govulncheck, source and binary mode)
+        shell: bash
+        run: |
+          set -uo pipefail
+          GOBIN="$RUNNER_TEMP/vuln-bin" go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" || exit 1
+          vc="$RUNNER_TEMP/vuln-bin/govulncheck"
+          "$vc" -version || true
+          for side in base head; do
+            pkg="$(grep -oE 'github\.com/google/go-licenses(/v2)?"' "$side/.github/tools/licenses/tools.go" | tr -d '"')"
+            echo "=== $side source mode: $pkg"
+            (cd "$side/.github/tools/licenses" && "$vc" -show verbose,traces "$pkg"); echo "$side source exit $?"
+            echo "=== $side binary mode"
+            "$vc" -mode=binary -show verbose "$RUNNER_TEMP/$side-bin/go-licenses"; echo "$side binary exit $?"
+          done
+          exit 0
+      - name: The real license check with both tools
+        shell: bash
+        working-directory: head
+        run: |
+          set -uo pipefail
+          list="$(grep -oE '\-\-allowed_licenses=[^ ]+' .github/workflows/ci.yml | head -1 | cut -d= -f2)"
+          pkgs=(./packages/... ./services/auth/... ./services/proxy/... ./services/relay/...)
+          echo "allowed: $list"
+          for side in base head; do
+            "$RUNNER_TEMP/$side-bin/go-licenses" check "${pkgs[@]}" --allowed_licenses="$list" 2> "$OUT/$side-check.err"
+            rc=$?
+            echo "$side check exit $rc"
+            grep -E 'allowed|Did not find|Failed' "$OUT/$side-check.err" || true
+            echo "$rc" > "$OUT/$side-check.rc"
+          done
+          printf '{{range .}}{{.Name}},{{.LicenseName}}\n{{end}}' > "$RUNNER_TEMP/t.tpl"
+          for side in base head; do
+            "$RUNNER_TEMP/$side-bin/go-licenses" report "${pkgs[@]}" --template "$RUNNER_TEMP/t.tpl" 2> "$OUT/$side-report.err" | sort > "$OUT/$side-report.csv"
+            echo "$side: $(wc -l < "$OUT/$side-report.csv") library/license rows"
+            cut -d, -f2 "$OUT/$side-report.csv" | sort | uniq -c
+          done
+          echo "--- report diff base -> head"
+          diff "$OUT/base-report.csv" "$OUT/head-report.csv" && echo "identical"
+          echo "--- remove one allowed license at a time"
+          for drop in ${list//,/ }; do
+            rest="$(tr ',' '\n' <<< "$list" | grep -vx "$drop" | paste -sd,)"
+            for side in base head; do
+              "$RUNNER_TEMP/$side-bin/go-licenses" check "${pkgs[@]}" --allowed_licenses="$rest" 2> "$RUNNER_TEMP/$side-drop.err"
+              rc=$?
+              grep -E '^Not allowed|^Did not find' "$RUNNER_TEMP/$side-drop.err" | sed -E "s/^.*library '?([^' ]+[^'.])'?\.?$/\1/" | sort > "$RUNNER_TEMP/$side-drop.libs"
+              echo "without $drop: $side exit $rc, $(wc -l < "$RUNNER_TEMP/$side-drop.libs") libraries rejected"
+            done
+            diff "$RUNNER_TEMP/base-drop.libs" "$RUNNER_TEMP/head-drop.libs" && echo "without $drop: same libraries"
+          done
+          [ "$(cat "$OUT/head-check.rc")" = 0 ]
+      - name: Fixture modules (allowed, forbidden, missing, mixed license)
+        shell: bash
+        run: |
+          set -uo pipefail
+          fx="$RUNNER_TEMP/fx"; mkdir -p "$fx"
+          apache=head/LICENSE
+          grep -q 'Apache License' "$apache" || { echo "no Apache text in head/LICENSE"; exit 1; }
+          apache="$PWD/$apache"
+          list="$(grep -oE '\-\-allowed_licenses=[^ ]+' head/.github/workflows/ci.yml | head -1 | cut -d= -f2)"
+          fail=0
+          for kind in allowed forbidden missing mixed; do
+            mkdir -p "$fx/$kind/main" "$fx/$kind/dep"
+            cp "$apache" "$fx/$kind/main/LICENSE"
+            printf 'module example.com/main\n\ngo 1.26.0\n\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => ../dep\n' > "$fx/$kind/main/go.mod"
+            printf 'package main\n\nimport "example.com/dep"\n\nfunc main() { dep.F() }\n' > "$fx/$kind/main/main.go"
+            printf 'module example.com/dep\n\ngo 1.26.0\n' > "$fx/$kind/dep/go.mod"
+            printf 'package dep\n\nfunc F() {}\n' > "$fx/$kind/dep/dep.go"
+            case "$kind" in
+              allowed) cp "$apache" "$fx/$kind/dep/LICENSE"; want=0 ;;
+              forbidden) cp /usr/share/common-licenses/GPL-3 "$fx/$kind/dep/LICENSE"; want=1 ;;
+              missing) want=1 ;;
+              mixed) cat "$apache" /usr/share/common-licenses/GPL-3 > "$fx/$kind/dep/LICENSE"; want=1 ;;
+            esac
+            for side in base head; do
+              (cd "$fx/$kind/main" && "$RUNNER_TEMP/$side-bin/go-licenses" check ./... --allowed_licenses="$list") 2> "$fx/err"
+              rc=$?
+              echo "fixture $kind: $side exit $rc"
+              sed 's/^/    /' "$fx/err"
+              [ "$side" = head ] && [ "$rc" != "$want" ] && { echo "UNEXPECTED head exit for $kind (want $want)"; fail=1; }
+            done
+          done
+          exit "$fail"
+      - name: OSV scans (canonical lockfiles and recursive)
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          osv="$RUNNER_TEMP/osv-scanner"
+          curl -fsSL --max-time 120 -o "$osv" "https://github.com/google/osv-scanner/releases/download/$OSV_VERSION/osv-scanner_linux_amd64" || exit 1
+          echo "$OSV_SHA256  $osv" | sha256sum -c || exit 1
+          chmod +x "$osv"
+          "$osv" --version
+          for side in base head; do
+            (
+              cd "$side"
+              mapfile -t args < <(python3 - <<'PY'
+          import yaml
+          print(yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["osv-scan"]["with"]["scan-args"])
+          PY
+              )
+              "$osv" scan source "${args[@]}" > "$OUT/$side-osv-canonical.txt" 2>&1
+              echo "$side canonical scan (osv-scan job's own arguments) exit $?"
+              tail -n 5 "$OUT/$side-osv-canonical.txt"
+              "$osv" scan source --recursive --config osv-scanner.toml --format json . > "$OUT/$side-osv-recursive.json" 2> "$OUT/$side-osv-recursive.err"
+              echo "$side recursive scan exit $?"
+            )
+            jq -r --arg root "$GITHUB_WORKSPACE/$side/" '
+              .results[]? | (.source.path | ltrimstr($root)) as $p | .packages[]
+              | .package as $k | .vulnerabilities[]? | [$p, $k.name, $k.version, .id] | @tsv' \
+              "$OUT/$side-osv-recursive.json" | sort -u > "$OUT/$side-osv-recursive.tsv"
+            echo "$side recursive: $(wc -l < "$OUT/$side-osv-recursive.tsv") advisory rows; per manifest:"
+            cut -f1 "$OUT/$side-osv-recursive.tsv" | sort | uniq -c
+            echo "$side recursive, license tool module:"
+            grep '^.github/tools/licenses/' "$OUT/$side-osv-recursive.tsv" || echo "  none"
+          done
+          echo "--- recursive diff base -> head"
+          diff "$OUT/base-osv-recursive.tsv" "$OUT/head-osv-recursive.tsv" && echo identical
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: license-tool-evidence
+          path: out
