@@ -1,0 +1,79 @@
+name: OSC Go toolchain pin evidence
+
+# Fork-only dispatch: runs `make check-tools` of base_ref and target_ref with the
+# Go that go.mod selects and reads its GO_VERSION line, then runs the Go pin guard
+# steps exactly as target_ref's own ci.yml spells them. Not part of upstream CI.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git branch, tag, or 40-character commit SHA to validate'
+        required: true
+        type: string
+      base_ref:
+        description: 'Commit SHA of the upstream base to compare with'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osc-adv-1513-${{ github.repository }}-${{ inputs.target_ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-pin-evidence:
+    name: go-pin-evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.base_ref }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          path: head
+          persist-credentials: false
+      - name: Provenance
+        shell: bash
+        env:
+          TARGET_REF: ${{ inputs.target_ref }}
+        run: |
+          set -euo pipefail
+          echo "tested_target_ref=$TARGET_REF"
+          echo "base SHA: $(git -C base rev-parse HEAD)"
+          echo "checked-out SHA: $(git -C head rev-parse HEAD)"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: head/go.mod
+          cache: false
+      - name: check-tools GO_VERSION line, base and head
+        shell: bash
+        run: |
+          set -uo pipefail
+          for tree in base head; do
+            # check-tools fails as a whole here: the runner lacks the other pinned tools.
+            line="$(make -C "$tree" check-tools 2>/dev/null | grep GO_VERSION)"
+            echo "$tree: $line" | tee -a "$GITHUB_STEP_SUMMARY"
+            printf '%s' "${line%% *}" > "$tree.verdict"
+          done
+          [[ "$(cat base.verdict)" == FAIL && "$(cat head.verdict)" == PASS ]]
+      - name: Guard steps of target_ref's ci.yml
+        shell: bash
+        working-directory: head
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > ../guard-steps.sh
+          import yaml
+          steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["repo-guards"]["steps"]
+          runs = [s["run"] for s in steps if "go_toolchain_pin" in s.get("run", "") or "go-toolchain-pin" in s.get("run", "")]
+          assert len(runs) == 2, runs
+          print("set -euxo pipefail")
+          print("\n".join(runs))
+          PY
+          bash ../guard-steps.sh
