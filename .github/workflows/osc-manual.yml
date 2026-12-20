@@ -168,6 +168,8 @@ jobs:
       run: bash infra/scripts/test-c2b-preflight.sh
     - name: PR tracking guard regression tests
       run: bash .github/scripts/test-check-pr-tracking.sh
+    - name: Reviewed license guard regression tests
+      run: bash .github/scripts/test-check-reviewed-license.sh
     - name: CI tiering policy tests
       run: bash infra/scripts/test-ci-tiering.sh
     - name: Benchmark bot release resolution tests
@@ -186,6 +188,10 @@ jobs:
       run: python3 infra/scripts/check-dependency-pins.py
     - name: Dependency pin guard regression tests
       run: python3 infra/scripts/test_check_dependency_pins.py
+    - name: Go toolchain pin guard
+      run: python3 infra/scripts/check-go-toolchain-pin.py
+    - name: Go toolchain pin guard regression tests
+      run: python3 infra/scripts/test_check_go_toolchain_pin.py
     - name: Contract registry guard
       run: python3 services/api/scripts/check_contract_registry.py
     - name: Deprecation record guard
