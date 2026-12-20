@@ -55,7 +55,7 @@ jobs:
       - name: check-tools GO_VERSION line, base and head
         shell: bash
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           for tree in base head; do
             # check-tools fails as a whole here: the runner lacks the other pinned tools.
             line="$(make -C "$tree" check-tools 2>/dev/null | grep GO_VERSION)"
@@ -68,12 +68,6 @@ jobs:
         working-directory: head
         run: |
           set -euo pipefail
-          python3 - <<'PY' > ../guard-steps.sh
-          import yaml
-          steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["repo-guards"]["steps"]
-          runs = [s["run"] for s in steps if "go_toolchain_pin" in s.get("run", "") or "go-toolchain-pin" in s.get("run", "")]
-          assert len(runs) == 2, runs
-          print("set -euxo pipefail")
-          print("\n".join(runs))
-          PY
-          bash ../guard-steps.sh
+          grep -oE 'python3 infra/scripts/[a-z_-]*go[_-]toolchain[_-]pin\.py' .github/workflows/ci.yml > ../guard-steps.txt
+          [[ "$(wc -l < ../guard-steps.txt)" == 2 ]]
+          bash -eux ../guard-steps.txt
