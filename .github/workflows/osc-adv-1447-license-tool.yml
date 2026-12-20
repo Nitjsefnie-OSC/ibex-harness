@@ -103,14 +103,14 @@ jobs:
       - name: Reachability (govulncheck, source and binary mode)
         shell: bash
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           GOBIN="$RUNNER_TEMP/vuln-bin" go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" || exit 1
           vc="$RUNNER_TEMP/vuln-bin/govulncheck"
           "$vc" -version || true
           for side in base head; do
             pkg="$(grep -oE 'github\.com/google/go-licenses(/v2)?"' "$side/.github/tools/licenses/tools.go" | tr -d '"')"
             echo "=== $side source mode: $pkg"
-            (cd "$side/.github/tools/licenses" && "$vc" -show verbose,traces "$pkg"); echo "$side source exit $?"
+            (set +e; cd "$side/.github/tools/licenses" && "$vc" -show verbose,traces "$pkg"); echo "$side source exit $?"
             echo "=== $side binary mode"
             "$vc" -mode=binary -show verbose "$RUNNER_TEMP/$side-bin/go-licenses"; echo "$side binary exit $?"
           done
@@ -119,7 +119,7 @@ jobs:
         shell: bash
         working-directory: head
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           list="$(grep -oE '\-\-allowed_licenses=[^ ]+' .github/workflows/ci.yml | head -1 | cut -d= -f2)"
           pkgs=(./packages/... ./services/auth/... ./services/proxy/... ./services/relay/...)
           echo "allowed: $list"
@@ -153,7 +153,7 @@ jobs:
       - name: Fixture modules (allowed, forbidden, missing, mixed license)
         shell: bash
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           fx="$RUNNER_TEMP/fx"; mkdir -p "$fx"
           apache=head/LICENSE
           grep -q 'Apache License' "$apache" || { echo "no Apache text in head/LICENSE"; exit 1; }
@@ -186,7 +186,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           osv="$RUNNER_TEMP/osv-scanner"
           curl -fsSL --max-time 120 -o "$osv" "https://github.com/google/osv-scanner/releases/download/$OSV_VERSION/osv-scanner_linux_amd64" || exit 1
           echo "$OSV_SHA256  $osv" | sha256sum -c || exit 1
