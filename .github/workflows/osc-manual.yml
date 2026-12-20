@@ -13,7 +13,6 @@
 #   - auth-validate-smoke [keeps its own if: ('true' == 'true') - evaluated as written on workflow_dispatch too] [WARNING: references repository secrets (secrets.TRUNK_API_TOKEN, secrets.TRUNK_ORG_URL_SLUG)]
 #   - site-build [keeps its own if: ('true' == 'true') - evaluated as written on workflow_dispatch too]
 #   - console-quality [keeps its own if: ('true' == 'true') - evaluated as written on workflow_dispatch too]
-#   - license-check [keeps its own if: ('true' == 'true') - evaluated as written on workflow_dispatch too]
 #   - go-mod-tidy [keeps its own if: ('true' == 'true') - evaluated as written on workflow_dispatch too]
 #   - shellcheck
 # Ungated (not emitted; needs edges dropped, needs.<job>.outputs.* in if: read as 'true'): changes
@@ -65,6 +64,7 @@
 #   - site-go-quality-gate: not in the keep list
 #   - site-deploy: not in the keep list
 #   - govulncheck: not in the keep list
+#   - license-check: not in the keep list
 #   - ci-gate-repo: not in the keep list
 #   - ci-gate-go: not in the keep list
 #   - ci-gate-site: not in the keep list
@@ -960,47 +960,6 @@ jobs:
         path: services/console/test-results/
         if-no-files-found: warn
         retention-days: 14
-  license-check:
-    name: license-check
-    if: '''true'' == ''true'''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-    - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a
-      with:
-        egress-policy: audit
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        ref: ${{ inputs.target_ref }}
-        persist-credentials: false
-    - name: Provenance
-      shell: bash
-      run: |
-        set -euo pipefail
-        echo "tested_target_ref=${{ inputs.target_ref }}"
-        checked_out_sha="$(git rev-parse HEAD)"
-        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
-          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
-          exit 1
-        fi
-        printf 'checked-out SHA: %s\n' "$checked_out_sha"
-    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-      with:
-        go-version-file: go.mod
-    - uses: ./.github/actions/setup-buf
-    - name: Generate protobuf stubs
-      working-directory: packages/proto
-      run: buf generate
-    - name: Install go-licenses
-      env:
-        TOOLS_MOD_DIR: ${{ github.workspace }}/.github/tools/licenses
-      run: bash .github/scripts/install-go-ci-tool.sh github.com/google/go-licenses
-    - name: Verify dependency licenses
-      run: |
-        go-licenses check ./packages/... ./services/auth/... ./services/proxy/... ./services/relay/... \
-          --allowed_licenses=MIT,Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,Unicode-DFS-2016,MPL-2.0
   go-mod-tidy:
     name: go-mod-tidy
     if: '''true'' == ''true'''
