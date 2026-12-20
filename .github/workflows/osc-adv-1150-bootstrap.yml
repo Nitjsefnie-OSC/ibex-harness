@@ -1,0 +1,269 @@
+name: OSC bootstrap soft-delete mutation probe
+
+# Fork-only dispatch probe, one dispatch per PR: checks that the new
+# soft-deleted owner and agent tests (services/auth bootstrap and the
+# infra/migrations/postgres PAT guard) and the restricted-file directory test
+# pass on target_ref, then runs the same tests on every mutant branch with a
+# fresh database each and reports KILLED, SURVIVED or ERROR per mutant.
+# The job is red on a failed baseline and on any SURVIVED or ERROR mutant.
+# Environment copied from the upstream auth-validate-smoke job. Not part of
+# upstream CI.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git branch, tag, or 40-character commit SHA to validate (the PR head)'
+        required: true
+        type: string
+      mutants:
+        description: 'Space-separated fork branch names of the mutants to probe'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osc-adv-1150-bootstrap-${{ github.repository }}-${{ inputs.target_ref }}
+  cancel-in-progress: true
+
+jobs:
+  osc-adv-1150-probe:
+    name: osc-adv-1150-probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      POSTGRES_MIGRATE_DSN: postgres://ibex:ibex@127.0.0.1:5432/ibex?sslmode=disable
+      POSTGRES_TEST_DSN: postgres://ibex:ibex@127.0.0.1:5432/ibex?sslmode=disable
+      OSC_ADMIN_DSN: postgres://ibex:ibex@127.0.0.1:5432/postgres?sslmode=disable
+      OSC_TEST_REGEX: '^(TestBootstrapIntegrationRejectsSoftDeletedOwner|TestBootstrapIntegrationRejectsSoftDeletedAgent|TestWriteRestrictedFileFailsWhenDirectoryCannotBeOpened|TestTenancyBootstrapPATGuard)$/^(soft-deleted_owner_refused|soft-deleted_agent_refused)$'
+      OSC_REQUIRED_PASS: 'TestBootstrapIntegrationRejectsSoftDeletedOwner TestBootstrapIntegrationRejectsSoftDeletedAgent TestWriteRestrictedFileFailsWhenDirectoryCannotBeOpened TestTenancyBootstrapPATGuard TestTenancyBootstrapPATGuard/soft-deleted_owner_refused TestTenancyBootstrapPATGuard/soft-deleted_agent_refused'
+    services:
+      postgres:
+        # pgvector 0.8.6 on PostgreSQL 16, the same immutable pin as upstream CI.
+        image: pgvector/pgvector:0.8.6-pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+        env:
+          POSTGRES_USER: ibex
+          POSTGRES_PASSWORD: ibex
+          POSTGRES_DB: ibex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ibex -d ibex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "tested_target_ref=${{ inputs.target_ref }}"
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+            exit 1
+          fi
+          printf 'checked-out SHA: %s\n' "$checked_out_sha"
+
+      - name: Probe report path
+        shell: bash
+        run: |
+          printf 'OSC_REPORT=%s\n' "$RUNNER_TEMP/osc-adv-1150-probe-report.txt" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: ./.github/actions/setup-buf
+
+      - name: Baseline on target_ref
+        shell: bash
+        run: |
+          set -uo pipefail
+          : > "$OSC_REPORT"
+          log="$RUNNER_TEMP/osc-adv-1150-baseline.log"
+          fail() {
+            echo "PROBE FAIL: $1" | tee -a "$OSC_REPORT" "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          # A fresh database, then the checked-out tree's own migrations.
+          psql "$OSC_ADMIN_DSN" -v ON_ERROR_STOP=1 -q \
+            -c 'DROP DATABASE IF EXISTS ibex WITH (FORCE)' -c 'CREATE DATABASE ibex' \
+            || fail "database reset failed"
+          (cd packages/proto && for attempt in 1 2 3; do
+              buf generate && break
+              if [ "$attempt" -eq 3 ]; then exit 1; fi
+              sleep 15
+            done) || fail "buf generate failed"
+          go run ./infra/migrations/postgres/cmd/migrate -command up || fail "migrate up failed"
+
+          rc=0
+          go test -count=1 -tags=integration -p 1 -timeout 20m -run "$OSC_TEST_REGEX" \
+            ./services/auth/internal/bootstrap/ ./infra/migrations/postgres/ -v >"$log" 2>&1 || rc=$?
+          cat "$log"
+          [ "$rc" -eq 0 ] || fail "go test exited $rc on target_ref"
+          for name in $OSC_REQUIRED_PASS; do
+            grep -Eq "^[[:space:]]*--- PASS: ${name} \(" "$log" || fail "no '--- PASS: $name' line on target_ref"
+          done
+          echo "PROBE OK" | tee -a "$OSC_REPORT" "$GITHUB_STEP_SUMMARY"
+
+      - name: Mutant probe loop
+        shell: bash
+        env:
+          MUTANTS: ${{ inputs.mutants }}
+        run: |
+          set -uo pipefail
+          any_bad=0
+          wt_root="$(mktemp -d "$RUNNER_TEMP/osc-wt-XXXXXX")"
+
+          # The test the plan expects to kill each known mutant; others have none.
+          expected_killer() {
+            case "$1" in
+              *adv/1150-g1) echo "TestBootstrapIntegrationRejectsSoftDeletedOwner" ;;
+              *adv/1150-g2) echo "TestBootstrapIntegrationRejectsSoftDeletedAgent" ;;
+              *adv/1150-g3) echo "TestTenancyBootstrapPATGuard/soft-deleted_owner_refused" ;;
+              *adv/1150-g4) echo "TestTenancyBootstrapPATGuard/soft-deleted_agent_refused" ;;
+              *adv/1150-discard) echo "TestWriteRestrictedFileFailsWhenDirectoryCannotBeOpened" ;;
+              *) echo "" ;;
+            esac
+          }
+
+          # --- FAIL: names, each with the first assertion line near it.
+          fail_details() {
+            awk '
+              function flush() {
+                if (name != "") {
+                  print "  --- FAIL: " name
+                  print "      " (msg != "" ? msg : (prev != "" ? prev : "(no assertion line captured)"))
+                  name = ""; prev = ""
+                }
+              }
+              /^[[:space:]]*--- / {
+                if ($0 ~ /--- FAIL: /) { flush(); n = $0; sub(/^[[:space:]]*--- FAIL: /, "", n); sub(/ \([0-9.]+s\)$/, "", n); name = n; msg = "" }
+                else { flush() }
+                next
+              }
+              /_test\.go:[0-9]+:/ {
+                line = $0; sub(/^[[:space:]]+/, "", line)
+                if (name != "" && msg == "") msg = line
+                prev = line
+              }
+              END { flush() }
+            ' "$1"
+          }
+
+          reset_db() {
+            psql "$OSC_ADMIN_DSN" -v ON_ERROR_STOP=1 -q \
+              -c 'DROP DATABASE IF EXISTS ibex WITH (FORCE)' -c 'CREATE DATABASE ibex'
+          }
+
+          # Prints "VERDICT|detail" for one mutant branch.
+          probe_one() {
+            local branch="$1" log="$2" wt="$3" ref
+            ref="origin/$branch"
+            if ! [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "ERROR|invalid branch name"; return
+            fi
+            if ! git rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
+              git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/$ref" >>"$log" 2>&1 || true
+            fi
+            if ! git rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
+              echo "ERROR|branch $branch not found on origin"; return
+            fi
+            git worktree add --detach "$wt" "$ref" >>"$log" 2>&1 || { echo "ERROR|worktree add failed"; return; }
+            echo "mutant tip: $(git rev-parse "$ref")" >>"$log"
+            reset_db >>"$log" 2>&1 || { echo "ERROR|database reset failed"; return; }
+            (cd "$wt/packages/proto" && for attempt in 1 2 3; do
+                buf generate && break
+                if [ "$attempt" -eq 3 ]; then exit 1; fi
+                sleep 15
+              done) >>"$log" 2>&1 || { echo "ERROR|buf generate failed"; return; }
+            (cd "$wt" && go run ./infra/migrations/postgres/cmd/migrate -command up) >>"$log" 2>&1 \
+              || { echo "ERROR|migrate up failed (setup)"; return; }
+
+            local tlog="$log.test" rc=0
+            (cd "$wt" && go test -count=1 -tags=integration -p 1 -timeout 20m -run "$OSC_TEST_REGEX" \
+              ./services/auth/internal/bootstrap/ ./infra/migrations/postgres/ -v) >"$tlog" 2>&1 || rc=$?
+            cat "$tlog" >>"$log"
+
+            if grep -Eq '\[(build|setup) failed\]' "$tlog"; then
+              echo "ERROR|build or package setup failed"
+            elif grep -Eq '^[[:space:]]*--- FAIL: ' "$tlog"; then
+              echo "KILLED|"
+            elif [ "$rc" -ne 0 ]; then
+              echo "ERROR|go test exited $rc with no failing test (harness failure, panic or timeout)"
+            else
+              local missing=""
+              for name in $OSC_REQUIRED_PASS; do
+                grep -Eq "^[[:space:]]*--- PASS: ${name} \(" "$tlog" || missing="$missing $name"
+              done
+              if [ -n "$missing" ]; then
+                echo "ERROR|passed but did not show PASS for:$missing"
+              else
+                echo "SURVIVED|"
+              fi
+            fi
+          }
+
+          for branch in $MUTANTS; do
+            slug="$(echo "$branch" | tr -c 'A-Za-z0-9._-' '-')"
+            log="$RUNNER_TEMP/osc-adv-1150-$slug.log"
+            : > "$log"
+            result="$(probe_one "$branch" "$log" "$wt_root/$slug")"
+            verdict="${result%%|*}"
+            detail="${result#*|}"
+            killer="$(expected_killer "$branch")"
+            {
+              echo "MUTANT $branch: $verdict"
+              [ -n "$detail" ] && echo "  $detail"
+              if [ "$verdict" = "KILLED" ]; then
+                fail_details "$log.test"
+                if [ -n "$killer" ]; then
+                  if grep -Eq "^[[:space:]]*--- FAIL: ${killer} \(" "$log.test"; then
+                    echo "  expected killer $killer: FAILED as expected"
+                  else
+                    echo "  expected killer $killer: did NOT fail (killed by another test)"
+                  fi
+                fi
+              fi
+            } | tee -a "$OSC_REPORT" "$GITHUB_STEP_SUMMARY"
+            if [ "$verdict" != "KILLED" ]; then
+              any_bad=1
+              echo "----- log tail for $branch -----" | tee -a "$OSC_REPORT"
+              tail -n 60 "$log" | tee -a "$OSC_REPORT"
+            fi
+            git worktree remove --force "$wt_root/$slug" >/dev/null 2>&1 || true
+          done
+
+          if [ -z "${MUTANTS//[[:space:]]/}" ]; then
+            echo "PROBE FAIL: the mutants input is empty" | tee -a "$OSC_REPORT" "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [ "$any_bad" -ne 0 ]; then
+            echo "PROBE FAIL: at least one mutant is SURVIVED or ERROR" | tee -a "$OSC_REPORT" "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "PROBE OK: every mutant KILLED" | tee -a "$OSC_REPORT" "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the probe report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: osc-adv-1150-probe-report
+          path: ${{ runner.temp }}/osc-adv-1150-probe-report.txt
+          if-no-files-found: warn
