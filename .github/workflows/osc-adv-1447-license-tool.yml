@@ -115,7 +115,54 @@ jobs:
             "$vc" -mode=binary -show verbose "$RUNNER_TEMP/$side-bin/go-licenses"; echo "$side binary exit $?"
           done
           exit 0
-      - name: The real license check with both tools
+      - name: The candidate's own license job steps, verbatim from its ci.yml
+        shell: bash
+        working-directory: head
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, yaml
+          steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["license-check"]["steps"]
+          for s in steps:
+              if s.get("name") in ("Install go-licenses", "Verify dependency licenses"):
+                  path = os.path.join(os.environ["RUNNER_TEMP"], s["name"].split()[0].lower() + "-step.sh")
+                  open(path, "w").write(s["run"])
+                  print(f"----- {s['name']}\n{s['run']}")
+          PY
+          mkdir -p "$RUNNER_TEMP/own-bin"
+          export GOBIN="$RUNNER_TEMP/own-bin" TOOLS_MOD_DIR="$PWD/.github/tools/licenses"
+          bash -e "$RUNNER_TEMP/install-step.sh"
+          export PATH="$GOBIN:$PATH"
+          command -v go-licenses
+          bash -e "$RUNNER_TEMP/verify-step.sh"
+          echo "OWN LICENSE JOB: green"
+      - name: The own verify step goes red on a changed dependency license
+        shell: bash
+        working-directory: head
+        run: |
+          set +e -uo pipefail
+          export PATH="$RUNNER_TEMP/own-bin:$PATH"
+          fail=0
+          probe() { # label, module, replacement file or "-" to remove
+            local dir lic rc
+            dir="$(go list -m -f '{{.Dir}}' "$2")"; lic="$dir/LICENSE"
+            [ -f "$lic" ] || { echo "PROBE $1: no $lic"; fail=1; return; }
+            sudo chmod -R u+w "$dir"; cp "$lic" "$RUNNER_TEMP/saved-license"
+            if [ "$3" = - ]; then rm -f "$lic"; else cp "$3" "$lic"; fi
+            bash -e "$RUNNER_TEMP/verify-step.sh" > "$RUNNER_TEMP/probe.out" 2>&1; rc=$?
+            cp "$RUNNER_TEMP/saved-license" "$lic"
+            echo "PROBE $1: exit $rc"
+            grep -E 'allowed|Did not find' "$RUNNER_TEMP/probe.out" | head -5
+            [ "$rc" -ne 0 ] || fail=1
+          }
+          probe "json-canonicalization relicensed to GPL-3" github.com/cyberphone/json-canonicalization /usr/share/common-licenses/GPL-3
+          probe "json-canonicalization without LICENSE" github.com/cyberphone/json-canonicalization -
+          probe "grpc relicensed to GPL-3" google.golang.org/grpc /usr/share/common-licenses/GPL-3
+          bash -e "$RUNNER_TEMP/verify-step.sh" > /dev/null 2>&1; rc=$?
+          echo "restored tree: exit $rc"
+          [ "$rc" = 0 ] || fail=1
+          exit "$fail"
+      - name: Both tools on the same tree, without the exception
         shell: bash
         working-directory: head
         run: |
@@ -125,31 +172,27 @@ jobs:
           echo "allowed: $list"
           for side in base head; do
             "$RUNNER_TEMP/$side-bin/go-licenses" check "${pkgs[@]}" --allowed_licenses="$list" 2> "$OUT/$side-check.err"
-            rc=$?
-            echo "$side check exit $rc"
-            grep -E 'allowed|Did not find|Failed' "$OUT/$side-check.err" || true
-            echo "$rc" > "$OUT/$side-check.rc"
+            echo "$side check without the exception: exit $?"
+            grep -E 'allowed|Did not find|Failed' "$OUT/$side-check.err"
           done
           printf '{{range .}}{{.Name}},{{.LicenseName}}\n{{end}}' > "$RUNNER_TEMP/t.tpl"
           for side in base head; do
             "$RUNNER_TEMP/$side-bin/go-licenses" report "${pkgs[@]}" --template "$RUNNER_TEMP/t.tpl" 2> "$OUT/$side-report.err" | sort > "$OUT/$side-report.csv"
-            echo "$side: $(wc -l < "$OUT/$side-report.csv") library/license rows"
+            echo "$side: $(wc -l < "$OUT/$side-report.csv") library/license rows, $(cut -d, -f1 "$OUT/$side-report.csv" | sort -u | wc -l) libraries"
             cut -d, -f2 "$OUT/$side-report.csv" | sort | uniq -c
           done
           echo "--- report diff base -> head"
           diff "$OUT/base-report.csv" "$OUT/head-report.csv" && echo "identical"
-          echo "--- remove one allowed license at a time"
-          for drop in ${list//,/ }; do
-            rest="$(tr ',' '\n' <<< "$list" | grep -vx "$drop" | paste -sd,)"
-            for side in base head; do
-              "$RUNNER_TEMP/$side-bin/go-licenses" check "${pkgs[@]}" --allowed_licenses="$rest" 2> "$RUNNER_TEMP/$side-drop.err"
-              rc=$?
-              grep -E '^Not allowed|^Did not find' "$RUNNER_TEMP/$side-drop.err" | sed -E "s/^.*library '?([^' ]+[^'.])'?\.?$/\1/" | sort > "$RUNNER_TEMP/$side-drop.libs"
-              echo "without $drop: $side exit $rc, $(wc -l < "$RUNNER_TEMP/$side-drop.libs") libraries rejected"
-            done
-            diff "$RUNNER_TEMP/base-drop.libs" "$RUNNER_TEMP/head-drop.libs" && echo "without $drop: same libraries"
-          done
-          [ "$(cat "$OUT/head-check.rc")" = 0 ]
+          ign="$(grep -oE '\-\-ignore=[^ ]+' .github/workflows/ci.yml | head -1)"
+          echo "--- what $ign removes from the v2 report"
+          [ -n "$ign" ] || { echo "no --ignore in ci.yml"; exit 1; }
+          "$RUNNER_TEMP/head-bin/go-licenses" report "${pkgs[@]}" "$ign" --template "$RUNNER_TEMP/t.tpl" 2> /dev/null | sort > "$OUT/head-report-ignore.csv"
+          diff "$OUT/head-report.csv" "$OUT/head-report-ignore.csv"
+          echo "--- packages whose path starts with ${ign#--ignore=}, with their module"
+          go list -deps -f '{{if .Module}}{{.ImportPath}} {{.Module.Path}}{{end}}' "${pkgs[@]}" | grep "^${ign#--ignore=}"
+          echo "--- modules in the build list whose path starts with it"
+          go list -m all | grep "^${ign#--ignore=}"
+          exit 0
       - name: Fixture modules (allowed, forbidden, missing, mixed license)
         shell: bash
         run: |
