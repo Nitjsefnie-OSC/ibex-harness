@@ -121,13 +121,15 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, yaml
+          import os, shlex, yaml
           steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["license-check"]["steps"]
           for s in steps:
               if s.get("name") in ("Install go-licenses", "Verify dependency licenses"):
                   path = os.path.join(os.environ["RUNNER_TEMP"], s["name"].split()[0].lower() + "-step.sh")
-                  open(path, "w").write(s["run"])
-                  print(f"----- {s['name']}\n{s['run']}")
+                  env = {k: v for k, v in s.get("env", {}).items() if "$" not in str(v)}
+                  body = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in env.items()) + s["run"]
+                  open(path, "w").write(body)
+                  print(f"----- {s['name']}\n{body}")
           PY
           mkdir -p "$RUNNER_TEMP/own-bin"
           export GOBIN="$RUNNER_TEMP/own-bin" TOOLS_MOD_DIR="$PWD/.github/tools/licenses"
@@ -136,6 +138,7 @@ jobs:
           command -v go-licenses
           bash -e "$RUNNER_TEMP/verify-step.sh"
           echo "OWN LICENSE JOB: green"
+          bash .github/scripts/test-check-reviewed-license.sh
       - name: The own verify step goes red on a changed dependency license
         shell: bash
         working-directory: head
@@ -152,11 +155,22 @@ jobs:
             bash -e "$RUNNER_TEMP/verify-step.sh" > "$RUNNER_TEMP/probe.out" 2>&1; rc=$?
             cp "$RUNNER_TEMP/saved-license" "$lic"
             echo "PROBE $1: exit $rc"
-            grep -E 'allowed|Did not find' "$RUNNER_TEMP/probe.out" | head -5
+            grep -E '^Not allowed|Did not find|^license text|^missing license|^unreviewed' "$RUNNER_TEMP/probe.out" | head -5
             [ "$rc" -ne 0 ] || fail=1
           }
           probe "json-canonicalization relicensed to GPL-3" github.com/cyberphone/json-canonicalization /usr/share/common-licenses/GPL-3
           probe "json-canonicalization without LICENSE" github.com/cyberphone/json-canonicalization -
+          jc="$(go list -m -f '{{.Dir}}' github.com/cyberphone/json-canonicalization)"
+          cat "$jc/LICENSE" /usr/share/common-licenses/GPL-3 > "$RUNNER_TEMP/notice-plus-gpl"
+          probe "json-canonicalization notice plus GPL-3 text" github.com/cyberphone/json-canonicalization "$RUNNER_TEMP/notice-plus-gpl"
+          local_license="$jc/go/src/webpki.org/jsoncanonicalizer/LICENSE"
+          [ -e "$local_license" ] && { echo "unexpected $local_license"; fail=1; }
+          cp /usr/share/common-licenses/GPL-3 "$local_license"
+          bash -e "$RUNNER_TEMP/verify-step.sh" > "$RUNNER_TEMP/probe.out" 2>&1; rc=$?
+          rm -f "$local_license"
+          echo "PROBE GPL-3 LICENSE beside the ignored package: exit $rc"
+          grep -E 'license' "$RUNNER_TEMP/probe.out" | tail -3
+          [ "$rc" -ne 0 ] || fail=1
           probe "grpc relicensed to GPL-3" google.golang.org/grpc /usr/share/common-licenses/GPL-3
           bash -e "$RUNNER_TEMP/verify-step.sh" > /dev/null 2>&1; rc=$?
           echo "restored tree: exit $rc"
@@ -183,9 +197,9 @@ jobs:
           done
           echo "--- report diff base -> head"
           diff "$OUT/base-report.csv" "$OUT/head-report.csv" && echo "identical"
-          ign="$(grep -oE '\-\-ignore=[^ ]+' .github/workflows/ci.yml | head -1)"
+          ign="--ignore=$(grep -oE 'NOTICE_ONLY_PACKAGE: [^ ]+' .github/workflows/ci.yml | cut -d' ' -f2)"
           echo "--- what $ign removes from the v2 report"
-          [ -n "$ign" ] || { echo "no --ignore in ci.yml"; exit 1; }
+          [ "$ign" != "--ignore=" ] || { echo "no ignored package in ci.yml"; exit 1; }
           "$RUNNER_TEMP/head-bin/go-licenses" report "${pkgs[@]}" "$ign" --template "$RUNNER_TEMP/t.tpl" 2> /dev/null | sort > "$OUT/head-report-ignore.csv"
           diff "$OUT/head-report.csv" "$OUT/head-report-ignore.csv"
           echo "--- packages whose path starts with ${ign#--ignore=}, with their module"
@@ -224,6 +238,48 @@ jobs:
               [ "$side" = head ] && [ "$rc" != "$want" ] && { echo "UNEXPECTED head exit for $kind (want $want)"; fail=1; }
             done
           done
+          exit "$fail"
+      - name: Only the exact package is exempt (sibling modules, real v2 binary and real script)
+        shell: bash
+        run: |
+          set +e -uo pipefail
+          export PATH="$RUNNER_TEMP/own-bin:$PATH"
+          pkg="$(grep -oE 'NOTICE_ONLY_PACKAGE: [^ ]+' head/.github/workflows/ci.yml | cut -d' ' -f2)"
+          list="$(grep -oE '\-\-allowed_licenses=[^ ]+' head/.github/workflows/ci.yml | head -1 | cut -d= -f2)"
+          mod=github.com/cyberphone/json-canonicalization
+          script="$PWD/head/.github/scripts/check-reviewed-license.sh"
+          apache="$PWD/head/LICENSE"
+          gpl=/usr/share/common-licenses/GPL-3
+          notice="$(cd head && go list -m -f '{{.Dir}}' "$mod")/LICENSE"
+          sha="$(sha256sum < "$notice" | cut -d' ' -f1)"
+          fail=0
+          # label, extra module path, extra package import path, license of the extra package
+          run_case() {
+            local root="$RUNNER_TEMP/sib/$1" rel lic_rc script_rc
+            mkdir -p "$root/main" "$root/jc/${pkg#"$mod"/}" "$root/extra"
+            cp "$apache" "$root/main/LICENSE"; cp "$notice" "$root/jc/LICENSE"
+            printf 'module %s\n\ngo 1.26.0\n' "$mod" > "$root/jc/go.mod"
+            printf 'package jsoncanonicalizer\n\nfunc F() {}\n' > "$root/jc/${pkg#"$mod"/}/a.go"
+            {
+              printf 'module example.com/main\n\ngo 1.26.0\n\nrequire %s v0.0.0\nreplace %s => ../jc\n' "$mod" "$mod"
+              if [ "$2" != "$mod" ]; then printf 'require %s %s\nreplace %s => ../extra\n' "$2" "$4" "$2"; fi
+            } > "$root/main/go.mod"
+            if [ "$2" = "$mod" ]; then rel="$root/jc/${3#"$mod"/}"; else
+              printf 'module %s\n\ngo 1.26.0\n' "$2" > "$root/extra/go.mod"; rel="$root/extra${3#"$2"}"; fi
+            mkdir -p "$rel"; cp "$gpl" "$rel/LICENSE"
+            printf 'package extra\n\nfunc G() {}\n' > "$rel/b.go"
+            printf 'package main\n\nimport (\n\tjc "%s"\n\textra "%s"\n)\n\nfunc main() { jc.F(); extra.G() }\n' "$pkg" "$3" > "$root/main/main.go"
+            (cd "$root/main" && go-licenses check ./... --allowed_licenses="$list" --ignore="$pkg") > "$root/lic.out" 2>&1; lic_rc=$?
+            (cd "$root/main" && bash "$script" "$pkg" "$sha" ./...) > "$root/script.out" 2>&1; script_rc=$?
+            echo "SIBLING $1: go-licenses exit $lic_rc, script exit $script_rc"
+            grep -hE 'allowed|Did not find|ignored|unreviewed|match' "$root/lic.out" "$root/script.out" | sed 's/^/    /'
+            [ "$lic_rc" -ne 0 ] || [ "$script_rc" -ne 0 ] || { echo "    BOTH PASSED"; fail=1; cat "$root/lic.out" "$root/script.out"; }
+          }
+          run_case v2-module "$mod/v2" "$mod/v2/extra" v2.0.0
+          run_case prefixed-module "$mod-foo" "$mod-foo/extra" v0.0.0
+          run_case same-module-other-package "$mod" "$mod/go/src/other" v0.0.0
+          run_case subpackage-of-the-ignored "$mod" "$pkg/extra" v0.0.0
+          run_case name-extends-the-ignored "$mod" "${pkg}2" v0.0.0
           exit "$fail"
       - name: OSV scans (canonical lockfiles and recursive)
         if: always()
